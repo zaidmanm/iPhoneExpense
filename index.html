@@ -703,6 +703,11 @@
         .payment-action-btn:active { background: var(--surface-2); transform: scale(0.95); }
 
         /* ── Custom Dialog ────────────────────────────── */
+        .pdf-viewer { display: none; position: fixed; z-index: 19000; inset: 0; background: rgba(20,20,20,0.96); flex-direction: column; }
+        .pdf-viewer.show { display: flex; }
+        .pdf-viewer-bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); background: #111; }
+        .pdf-viewer-title { flex: 1; color: #fff; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .pdf-viewer-pages { flex: 1; overflow: auto; padding: 8px; -webkit-overflow-scrolling: touch; }
         .custom-dialog-overlay { display: none; position: fixed; z-index: 20000; inset: 0; background: rgba(0,0,0,0.65); align-items: center; justify-content: center; padding: 20px; }
         .custom-dialog-overlay.show { display: flex; }
         .custom-dialog { background: var(--surface); border-radius: var(--r-xl); padding: 26px; max-width: 360px; width: 100%; box-shadow: var(--sh-lg); border-top: 3px solid var(--amber); }
@@ -1009,6 +1014,13 @@
                     <button class="btn btn-secondary" onclick="closeAdvanced(); pushToGist()">⬆ Save current data to cloud</button>
                 </div>
             </div>
+            <div class="adv-section" id="advSaveHomeSection" style="display:none;">
+                <div class="adv-section-label">📂 Save Location</div>
+                <div class="adv-btn-group">
+                    <button class="btn btn-primary" onclick="pickSaveHome()">📂 Change save location…</button>
+                    <div id="advSaveHomeName" style="font-size:12px;color:var(--ash);margin-top:4px;"></div>
+                </div>
+            </div>
             <div class="adv-section" id="advFolderSection" style="display:none;">
                 <div class="adv-section-label">📂 Report Files Folder</div>
                 <div class="adv-btn-group">
@@ -1176,6 +1188,16 @@
     </div>
 
     <!-- Custom Dialog -->
+    <!-- In-app PDF viewer -->
+    <div class="pdf-viewer" id="pdfViewer">
+        <div class="pdf-viewer-bar">
+            <div class="pdf-viewer-title" id="pdfViewerTitle"></div>
+            <button class="btn btn-secondary" onclick="sharePdfViewer()">📤 Share</button>
+            <button class="btn btn-primary" onclick="closePdfViewer()">✕ Close</button>
+        </div>
+        <div class="pdf-viewer-pages" id="pdfViewerPages"></div>
+    </div>
+
     <div class="custom-dialog-overlay" id="customDialog" onclick="if(event.target === this) closeCustomDialog()">
         <div class="custom-dialog">
             <div class="custom-dialog-title" id="dialogTitle">Notice</div>
@@ -2898,8 +2920,16 @@
 
         async function openAdvanced() {
             document.getElementById('advModal').classList.add('show');
-            // Show folder picker section only in browsers that support File System Access API
-            if ('showDirectoryPicker' in window) {
+            // One save location for every save and open screen
+            if ('showSaveFilePicker' in window) {
+                document.getElementById('advSaveHomeSection').style.display = '';
+                const home = await idbGet('saveHome');
+                document.getElementById('advSaveHomeName').textContent = home
+                    ? ('Saves and opens start in the folder of: ' + home.name)
+                    : 'Not set yet. Your next save sets it, or tap to choose now.';
+            }
+            // Computer-only: folder the app reads reports from by name
+            if ('showDirectoryPicker' in window && !/Android/i.test(navigator.userAgent)) {
                 document.getElementById('advFolderSection').style.display = '';
                 const dir = await idbGet('reportDir');
                 const nameEl = document.getElementById('advFolderName');
@@ -2908,6 +2938,22 @@
         }
         function closeAdvanced() {
             document.getElementById('advModal').classList.remove('show');
+        }
+
+        async function pickSaveHome() {
+            if (!('showOpenFilePicker' in window)) return;
+            showDialog('Choose Save Location',
+                'On the next screen, go to the folder you want (for example your Google Drive reports folder) and tap any file inside it.\n\nSaves and opens will start there every time until you change it here.',
+                async function() {
+                    try {
+                        const [h] = await window.showOpenFilePicker({ multiple: false });
+                        await idbPut('saveHome', h);
+                        document.getElementById('advSaveHomeName').textContent = 'Saves and opens start in the folder of: ' + h.name;
+                        showDialog('Save Location Set ✓', `Saves and opens will start in the folder of ${h.name}.`);
+                    } catch(e) {
+                        if (e.name !== 'AbortError') showDialog('Error', e.message);
+                    }
+                });
         }
 
         async function pickReportFolder() {
@@ -3062,7 +3108,7 @@
                 closePaymentTracking();
                 openReportFileForAction(report.fileName || null, function(reportFile) {
                     loadReportData(reportFile.formData);
-                });
+                }, report.reportNumber);
             };
             const currentReport = document.getElementById('reportNumber').value;
             if (currentReport) {
@@ -3129,9 +3175,9 @@
             }
 
             // Save PDF first via file picker, then silently overwrite JSON if already saved
-            savePDFFile(pdfDataUri, pdfFileName, trackIdx, function() {
-                saveReportFileSilent(reportFile, trackIdx);
-            });
+            savePDFFile(pdfDataUri, pdfFileName, trackIdx, function(saved) {
+                if (saved) saveReportFileSilent(reportFile, trackIdx);
+            }, reportNumber);
         }
 
         // ── Email Reports ──────────────────────────────────────────────────────────
@@ -3372,14 +3418,105 @@
             } catch(e) { return null; }
         }
 
-        // Returns last-used file handle (for startIn hint), or null
-        async function getLastFileHandle() {
-            const h = await idbGet('lastFile');
+        // ── Rigid file handling ────────────────────────────────────────────────────
+        // One way to save on every device that has the file-save screen:
+        //   • Every save and open screen starts in the one save location (saveHome),
+        //     which only changes when the user picks a new one in Advanced. If none is
+        //     set yet, the first save sets it.
+        //   • First save of a report → save screen. That file is remembered for the report
+        //     (pfh_<report#> for the PDF, rfh_<report#> for the report file).
+        //   • Next saves of the same report → ask "Replace?" and write over that same
+        //     file. "No" cancels the save. Never a second copy.
+        //   • No quiet fallback to Downloads when the save screen fails.
+        // Opening a report or PDF uses the remembered file first, then the app's own
+        // copy, and only then the open screen.
+
+        async function getSavedHandle(key) {
+            const h = await idbGet(key);
             return (h && h.kind === 'file') ? h : null;
         }
 
+        async function ensurePerm(handle, mode) {
+            try {
+                if (handle.queryPermission && (await handle.queryPermission({ mode })) === 'granted') return true;
+                if (handle.requestPermission) return (await handle.requestPermission({ mode })) === 'granted';
+                return true; // no permission API: just try
+            } catch(e) { return false; }
+        }
+
+        async function writeToHandle(handle, data) {
+            const writable = await handle.createWritable();
+            await writable.write(data);
+            await writable.close();
+        }
+
+        function askReplace(fileName) {
+            return new Promise(resolve => {
+                showConfirm('Replace Saved File?',
+                    `${fileName} is already saved.\n\nReplace it with this version?\n\nNo = cancel this save.`,
+                    () => resolve(true), () => resolve(false));
+            });
+        }
+
+        // Opens the save screen in the usual save folder. Returns the file handle, or null if cancelled.
+        async function pickAndSave(suggestedName, types, data) {
+            const opts = { suggestedName, types };
+            const home = await getSavedHandle('saveHome');
+            if (home) opts.startIn = home;
+            let fh;
+            try {
+                fh = await window.showSaveFilePicker(opts);
+            } catch(e) {
+                if (e.name === 'AbortError') return null;
+                if (!opts.startIn) throw e;
+                // The remembered start folder is gone — open the save screen without it
+                delete opts.startIn;
+                try { fh = await window.showSaveFilePicker(opts); }
+                catch(e2) { if (e2.name === 'AbortError') return null; throw e2; }
+            }
+            await writeToHandle(fh, data);
+            if (!home) {
+                // No save location yet: this folder becomes it
+                await idbPut('saveHome', fh);
+                showDialog('Save Location Set ✓',
+                    `Saves and opens will start in the folder of ${fh.name} every time.\n\nTo change it: Advanced → Change save location.`);
+            }
+            return fh;
+        }
+
+        // Returns 'saved' or 'cancelled'. Throws if the file could not be written.
+        async function saveFileRigid(handleKey, fileName, types, data) {
+            const remembered = handleKey ? await getSavedHandle(handleKey) : null;
+            if (remembered) {
+                const ok = await askReplace(remembered.name || fileName);
+                if (!ok) return 'cancelled';
+                if (await ensurePerm(remembered, 'readwrite')) {
+                    try {
+                        await writeToHandle(remembered, data);
+                        return 'saved';
+                    } catch(e) { console.warn('Remembered file could not be written, asking again:', e.message); }
+                }
+                // Remembered file can't be reached any more: fall through to the save screen
+            }
+            const fh = await pickAndSave(fileName, types, data);
+            if (!fh) return 'cancelled';
+            if (handleKey) await idbPut(handleKey, fh);
+            return 'saved';
+        }
+
+        function reportFileCopy(reportFile) {
+            // App's own copy of the report file, without the big PDF inside it
+            const copy = Object.assign({}, reportFile);
+            delete copy.pdfData;
+            return copy;
+        }
+
+        const PDF_TYPES  = [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }];
+        const JSON_TYPES = [{ description: 'ORICS Report', accept: { 'application/json': ['.json'] } }];
+
         // ── Save PDF File ──────────────────────────────────────────────────────────
-        async function savePDFFile(pdfDataUri, pdfFileName, trackingIndex, onDone) {
+        // onDone(saved) — saved is true only when the PDF was written
+        async function savePDFFile(pdfDataUri, pdfFileName, trackingIndex, onDone, reportNumber) {
             const base64  = pdfDataUri.split(',')[1];
             const binary  = atob(base64);
             const bytes   = new Uint8Array(binary.length);
@@ -3393,70 +3530,57 @@
                     r.hasPdfFile = true;
                     updatePaymentList();
                 }
-                if (onDone) onDone();
             };
 
             if ('showSaveFilePicker' in window) {
                 try {
-                    const pickerOpts = {
-                        suggestedName: pdfFileName,
-                        types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }]
-                    };
-                    const lastFile = await getLastFileHandle();
-                    const lastDir  = await getRememberedDir('readwrite');
-                    if (lastFile)     pickerOpts.startIn = lastFile;
-                    else if (lastDir) pickerOpts.startIn = lastDir;
-
-                    const fileHandle = await window.showSaveFilePicker(pickerOpts);
-                    await idbPut('lastFile', fileHandle);
-
-                    const writable = await fileHandle.createWritable();
-                    await writable.write(pdfBlob);
-                    await writable.close();
-                    markPdfSaved();
-                    return;
+                    const res = await saveFileRigid(reportNumber ? 'pfh_' + reportNumber : null,
+                                                    pdfFileName, PDF_TYPES, pdfBlob);
+                    if (res === 'saved') markPdfSaved();
+                    if (onDone) onDone(res === 'saved');
                 } catch(e) {
-                    if (e.name === 'AbortError') { if (onDone) onDone(); return; }
                     console.error('savePDFFile:', e);
+                    showDialog('Not Saved', `${pdfFileName} could not be saved. Nothing was saved.\n\n${e.message}`);
+                    if (onDone) onDone(false);
                 }
+                return;
             }
-            // Fallback: download
+            // This browser has no save screen: download
             const url = URL.createObjectURL(pdfBlob);
             iosSafeDownload(url, pdfFileName);
             URL.revokeObjectURL(url);
             markPdfSaved();
+            if (onDone) onDone(true);
         }
 
         // ── Save Report File ───────────────────────────────────────────────────────
-        // Silent JSON save — only overwrites if a handle was already stored; no dialog, no new picker
+        // Silent report-file save, part of the same PDF save: only writes over the report
+        // file already remembered for this report; no screen, no second copy
         async function saveReportFileSilent(reportFile, trackingIndex) {
             const json = JSON.stringify(reportFile, null, 2);
             const reportNumber = reportFile.formData && reportFile.formData.reportNumber;
-            if (reportNumber && 'showSaveFilePicker' in window) {
-                try {
-                    const handle = await idbGet('rfh_' + reportNumber);
-                    if (handle) {
-                        const writable = await handle.createWritable();
-                        await writable.write(json);
-                        await writable.close();
-                        if (submittedReports[trackingIndex]) {
-                            const r = submittedReports[trackingIndex];
-                            setLocalFileStatus(r.reportNumber, true, r.hasPdfFile);
-                            r.hasFile = true;
-                            updatePaymentList();
-                        }
+            if (!reportNumber) return;
+            try { await idbPut('json_' + reportNumber, reportFileCopy(reportFile)); } catch(e) {}
+            if (!('showSaveFilePicker' in window)) return;
+            try {
+                const handle = await getSavedHandle('rfh_' + reportNumber);
+                if (handle && await ensurePerm(handle, 'readwrite')) {
+                    await writeToHandle(handle, json);
+                    if (submittedReports[trackingIndex]) {
+                        const r = submittedReports[trackingIndex];
+                        setLocalFileStatus(r.reportNumber, true, r.hasPdfFile);
+                        r.hasFile = true;
+                        updatePaymentList();
                     }
-                    // If no stored handle, skip silently — user hasn't saved JSON yet
-                    return;
-                } catch(e) { console.warn('Silent JSON save failed:', e.message); }
-            }
-            // Mobile: no file handle API, skip silently — user can save JSON manually
-            return;
+                }
+                // No remembered report file yet: skip — user saves it once with Save Report
+            } catch(e) { console.warn('Silent report file save failed:', e.message); }
         }
 
         async function saveReportFile(reportFile, trackingIndex) {
             const json     = JSON.stringify(reportFile, null, 2);
             const fileName = reportFile.fileName;
+            const rn       = reportFile.formData && reportFile.formData.reportNumber;
 
             const markSaved = () => {
                 if (submittedReports[trackingIndex]) {
@@ -3465,54 +3589,36 @@
                     r.hasFile = true;
                     updatePaymentList();
                 }
+                if (rn) idbPut('json_' + rn, reportFileCopy(reportFile)).catch(() => {});
             };
 
             if ('showSaveFilePicker' in window) {
                 try {
-                    const pickerOpts = {
-                        suggestedName: fileName,
-                        types: [{ description: 'ORICS Report', accept: { 'application/json': ['.json'] } }]
-                    };
-                    // Start picker in last-used directory
-                    const lastFile = await getLastFileHandle();
-                    const lastDir  = await getRememberedDir('readwrite');
-                    if (lastFile) pickerOpts.startIn = lastFile;
-                    else if (lastDir) pickerOpts.startIn = lastDir;
-
-                    const fileHandle = await window.showSaveFilePicker(pickerOpts);
-                    await idbPut('lastFile', fileHandle);
-                    // Remember handle for this report so future PDF exports can overwrite silently
-                    const rn = reportFile.formData && reportFile.formData.reportNumber;
-                    if (rn) await idbPut('rfh_' + rn, fileHandle);
-
-                    // Also store directory handle for auto-open (resolve via showDirectoryPicker would
-                    // require user gesture; instead we rely on startIn + manual open for first time)
-                    const writable = await fileHandle.createWritable();
-                    await writable.write(json);
-                    await writable.close();
+                    const res = await saveFileRigid(rn ? 'rfh_' + rn : null, fileName, JSON_TYPES, json);
+                    if (res !== 'saved') return;
                     markSaved();
                     showDialog('Report Saved ✓',
-                        `Saved: ${fileName}\n\nNext time you open this report from Payment Tracking, the app will start in this folder automatically.`);
-                    return;
+                        `Saved: ${fileName}\n\nNext time you save or open this report, the app uses this same file.`);
                 } catch(e) {
-                    if (e.name === 'AbortError') return;
-                    console.error('showSaveFilePicker:', e);
+                    console.error('saveReportFile:', e);
+                    showDialog('Not Saved', `${fileName} could not be saved. Nothing was saved.\n\n${e.message}`);
                 }
+                return;
             }
-            // Fallback: download
+            // This browser has no save screen: download
             const blob = new Blob([json], { type: 'application/json' });
             const url  = URL.createObjectURL(blob);
             iosSafeDownload(url, fileName);
             URL.revokeObjectURL(url);
             markSaved();
-            showDialog('Report Downloaded ✓',
-                `${fileName} saved to Downloads.\n\nFor automatic folder memory, open this page in Chrome or Edge on desktop.`);
+            showDialog('Report Downloaded ✓', `${fileName} saved to Downloads.`);
         }
 
-        // ── Unified file opener: auto-open from remembered dir, else picker ──────
+        // ── Unified file opener ───────────────────────────────────────────────────
+        // Order: remembered file for this report → app's own copy → remembered folder → open screen
         // type: 'pdf' | 'json'
         // onData(blob)  for pdf,  onData(parsedObject) for json
-        async function openFileForAction(fileName, type, onData) {
+        async function openFileForAction(fileName, type, onData, reportNumber) {
             const isPdf  = type === 'pdf';
             const mimeType = isPdf ? 'application/pdf' : 'application/json';
             const ext      = isPdf ? ['.pdf'] : ['.json'];
@@ -3532,7 +3638,22 @@
                 }
             };
 
-            // Auto-open from remembered directory
+            if (reportNumber) {
+                // 1. The file this report was saved to
+                const h = await getSavedHandle((isPdf ? 'pfh_' : 'rfh_') + reportNumber);
+                if (h && await ensurePerm(h, 'read')) {
+                    try { await deliver(await h.getFile()); return; }
+                    catch(e) { console.warn('Remembered file could not be opened:', e.message); }
+                }
+                // 2. The app's own copy
+                const copy = await idbGet((isPdf ? 'pdf_' : 'json_') + reportNumber);
+                if (copy) {
+                    if (isPdf && copy.size > 0) { onData(copy); return; }
+                    if (!isPdf && copy.formData) { onData(copy); return; }
+                }
+            }
+
+            // 3. Remembered folder (computers)
             if ('showOpenFilePicker' in window && fileName) {
                 const dir = await getRememberedDir('read');
                 if (dir) {
@@ -3545,20 +3666,33 @@
                 }
             }
 
-            // Manual picker
+            // 4. Open screen, starting in the usual save folder
             if ('showOpenFilePicker' in window) {
                 const pickerOpts = { types: [{ description: desc, accept: { [mimeType]: ext } }], multiple: false };
-                const lastFile = await getLastFileHandle();
-                const lastDir  = await getRememberedDir('read');
-                if (lastFile)     pickerOpts.startIn = lastFile;
-                else if (lastDir) pickerOpts.startIn = lastDir;
-
-                window.showOpenFilePicker(pickerOpts).then(async ([handle]) => {
+                const home = await getSavedHandle('saveHome');
+                if (home) pickerOpts.startIn = home;
+                const useHandle = async (handle) => {
                     try {
-                        await idbPut('lastFile', handle);
+                        // Remember it for this report if it's the expected file
+                        if (reportNumber && fileName && handle.name === fileName) {
+                            await idbPut((isPdf ? 'pfh_' : 'rfh_') + reportNumber, handle);
+                        }
                         await deliver(await handle.getFile());
                     } catch(e) { showDialog('Error', 'Could not read file: ' + e.message); }
-                }).catch(e => { if (e.name !== 'AbortError') showDialog('Error', e.message); });
+                };
+                try {
+                    const [handle] = await window.showOpenFilePicker(pickerOpts);
+                    await useHandle(handle);
+                } catch(e) {
+                    if (e.name === 'AbortError') return;
+                    if (pickerOpts.startIn) {
+                        delete pickerOpts.startIn;
+                        try { const [handle] = await window.showOpenFilePicker(pickerOpts); await useHandle(handle); }
+                        catch(e2) { if (e2.name !== 'AbortError') showDialog('Error', e2.message); }
+                    } else {
+                        showDialog('Error', e.message);
+                    }
+                }
             } else {
                 // Mobile / Firefox fallback
                 const input = document.createElement('input');
@@ -3574,16 +3708,73 @@
         }
 
         // Thin wrapper — delegates to unified openFileForAction
-        function openReportFileForAction(fileName, onData) {
-            openFileForAction(fileName, 'json', onData);
+        function openReportFileForAction(fileName, onData, reportNumber) {
+            openFileForAction(fileName, 'json', onData, reportNumber);
         }
 
         function openReportPDF(index) {
             const report = submittedReports[index];
             if (!report) return;
             openFileForAction(report.pdfFileName || null, 'pdf', function(blob) {
-                window.open(URL.createObjectURL(blob), '_blank');
-            });
+                showPdfViewer(blob, report.pdfFileName || ('Report_' + report.reportNumber + '.pdf'));
+            }, report.reportNumber);
+        }
+
+        // ── In-app PDF viewer ─────────────────────────────────────────────────────
+        let pdfViewerFile = null;
+
+        async function showPdfViewer(blob, fileName) {
+            pdfViewerFile = new File([blob], fileName, { type: 'application/pdf' });
+            const overlay = document.getElementById('pdfViewer');
+            const pages   = document.getElementById('pdfViewerPages');
+            document.getElementById('pdfViewerTitle').textContent = fileName;
+            pages.innerHTML = '<div style="color:#fff;padding:20px;text-align:center;">Loading…</div>';
+            overlay.classList.add('show');
+
+            if (typeof pdfjsLib === 'undefined') {
+                pages.innerHTML = '<div style="color:#fff;padding:20px;text-align:center;">The viewer needs the internet the first time. Tap Share to open it in another app.</div>';
+                return;
+            }
+            try {
+                const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+                pages.innerHTML = '';
+                const width = Math.min(pages.clientWidth || window.innerWidth, 1000) - 16;
+                for (let p = 1; p <= pdf.numPages; p++) {
+                    const page = await pdf.getPage(p);
+                    const base = page.getViewport({ scale: 1 });
+                    const ratio = window.devicePixelRatio || 1;
+                    const viewport = page.getViewport({ scale: (width / base.width) * ratio });
+                    const canvas = document.createElement('canvas');
+                    canvas.width  = viewport.width;
+                    canvas.height = viewport.height;
+                    canvas.style.width = width + 'px';
+                    canvas.style.display = 'block';
+                    canvas.style.margin = '0 auto 10px';
+                    canvas.style.background = '#fff';
+                    pages.appendChild(canvas);
+                    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+                }
+            } catch(e) {
+                console.error('PDF viewer:', e);
+                pages.innerHTML = '<div style="color:#fff;padding:20px;text-align:center;">This PDF could not be shown here. Tap Share to open it in another app.</div>';
+            }
+        }
+
+        function closePdfViewer() {
+            document.getElementById('pdfViewer').classList.remove('show');
+            document.getElementById('pdfViewerPages').innerHTML = '';
+            pdfViewerFile = null;
+        }
+
+        async function sharePdfViewer() {
+            if (!pdfViewerFile) return;
+            const files = [pdfViewerFile];
+            if (navigator.canShare && navigator.canShare({ files })) {
+                try { await navigator.share({ files, title: pdfViewerFile.name }); }
+                catch(e) { if (e.name !== 'AbortError') showDialog('Error', e.message); }
+            } else {
+                showDialog('Share Not Available', 'This browser cannot send files to other apps.');
+            }
         }
 
         function openPaymentTracking() {
@@ -4235,7 +4426,7 @@
                 closeLoadReportModal();
                 openReportFileForAction(report.fileName || null, function(reportFile) {
                     loadReportData(reportFile.formData);
-                });
+                }, report.reportNumber);
             };
             const currentReport = document.getElementById('reportNumber').value;
             if (currentReport) {
