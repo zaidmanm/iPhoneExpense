@@ -2568,8 +2568,9 @@
         function clearForm() {
             const currentReport = document.getElementById('reportNumber').value;
             const doClear = function() {
-                // Note: We do NOT clear technician name or mileage rate - they persist
-                document.getElementById('reportNumber').value = '';
+                // Note: We do NOT clear technician name, mileage rate or the service
+                // report number - they persist. The report number is kept for reference
+                // (the next report is usually the next page in the block) and edited by hand.
                 document.getElementById('companyName').value = '';
                 document.getElementById('machineSerial').value = '';
                 document.getElementById('serviceLocation').value = '';
@@ -2597,6 +2598,9 @@
                 // Clear saved data from localStorage (but keep technician name and mileage rate)
                 localStorage.removeItem('expenseReportData');
                 localStorage.removeItem('receiptImagesData');
+
+                // Re-save the cleared form so the kept report number survives a reload
+                if (document.getElementById('reportNumber').value) saveData();
             };
 
             if (currentReport) {
