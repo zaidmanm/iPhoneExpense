@@ -1061,7 +1061,6 @@
             <div class="adv-section" id="advSaveHomeSection" style="display:none;">
                 <div class="adv-section-label">📂 Save Location</div>
                 <div class="adv-btn-group">
-                    <input type="text" id="advSaveHomeLabel" aria-label="Save folder name" placeholder="Type the folder name" oninput="setSaveHomeLabel(this.value)" style="width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:8px;font-size:15px;font-weight:600;margin-bottom:6px;">
                     <button class="btn btn-primary" onclick="pickSaveHome()">📂 Change save location…</button>
                 </div>
             </div>
@@ -3962,7 +3961,7 @@
             // One save location for every save and open screen
             if ('showSaveFilePicker' in window) {
                 document.getElementById('advSaveHomeSection').style.display = '';
-                document.getElementById('advSaveHomeLabel').value = localStorage.getItem('saveHomeLabel') || '';
+
             }
             // Computer-only: folder the app reads reports from by name
             if ('showDirectoryPicker' in window && !/Android/i.test(navigator.userAgent)) {
@@ -3978,9 +3977,7 @@
 
         // What the save location is called. The phone only tells the app a file's name, never
         // the folder's, so the folder name is whatever Mike types; otherwise the file is named.
-        function setSaveHomeLabel(v) {
-            localStorage.setItem('saveHomeLabel', v.trim());
-        }
+
 
         function showCloudStatus() {
             const cfg = getGistCfg();
@@ -4022,10 +4019,7 @@
                     try {
                         const [h] = await window.showOpenFilePicker({ multiple: false });
                         await idbPut('saveHome', h);
-                        localStorage.setItem('saveHomeLabel', '');
-                        const box = document.getElementById('advSaveHomeLabel');
-                        box.value = '';
-                        showDialog('Save Location Set ✓', 'Type the new folder name in the box.', () => box.focus());
+                        showDialog('Save Location Set ✓', 'Saves and opens will start in that folder until you change it here.');
                     } catch(e) {
                         if (e.name !== 'AbortError') showDialog('Error', e.message);
                     }
@@ -4565,7 +4559,7 @@
                 // No save location yet: this folder becomes it
                 await idbPut('saveHome', fh);
                 if (!quiet) showDialog('Save Location Set ✓',
-                    'Saves go to this folder every time.\n\nTo change it or type its name: Advanced → Save Location.');
+                    'Saves go to this folder every time.\n\nTo change it: Advanced → Save Location.');
             }
             return fh;
         }
