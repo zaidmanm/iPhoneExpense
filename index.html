@@ -1061,9 +1061,7 @@
             <div class="adv-section" id="advSaveHomeSection" style="display:none;">
                 <div class="adv-section-label">📂 Save Location</div>
                 <div class="adv-btn-group">
-                    <div id="advSaveHomeName" style="font-size:14px;font-weight:600;color:var(--void);margin-bottom:2px;"></div>
-                    <label for="advSaveHomeLabel" style="font-size:12px;color:var(--ash);">Folder name to show here (the phone doesn't tell the app):</label>
-                    <input type="text" id="advSaveHomeLabel" placeholder="e.g. Google Drive › Service Reports" oninput="setSaveHomeLabel(this.value)" style="width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font-size:14px;margin-bottom:6px;">
+                    <input type="text" id="advSaveHomeLabel" aria-label="Save folder name" placeholder="Type the folder name" oninput="setSaveHomeLabel(this.value)" style="width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:8px;font-size:15px;font-weight:600;margin-bottom:6px;">
                     <button class="btn btn-primary" onclick="pickSaveHome()">📂 Change save location…</button>
                 </div>
             </div>
@@ -3965,7 +3963,6 @@
             if ('showSaveFilePicker' in window) {
                 document.getElementById('advSaveHomeSection').style.display = '';
                 document.getElementById('advSaveHomeLabel').value = localStorage.getItem('saveHomeLabel') || '';
-                await showSaveHomeName();
             }
             // Computer-only: folder the app reads reports from by name
             if ('showDirectoryPicker' in window && !/Android/i.test(navigator.userAgent)) {
@@ -3981,23 +3978,8 @@
 
         // What the save location is called. The phone only tells the app a file's name, never
         // the folder's, so the folder name is whatever Mike types; otherwise the file is named.
-        async function saveHomeText() {
-            const label = (localStorage.getItem('saveHomeLabel') || '').trim();
-            if (label) return label;
-            const home = await idbGet('saveHome');
-            return home ? ('the folder with ' + home.name) : '';
-        }
-
-        async function showSaveHomeName() {
-            const t = await saveHomeText();
-            document.getElementById('advSaveHomeName').textContent = t
-                ? ('📂 Saves go to: ' + t)
-                : 'Not set yet. Your next save sets it, or choose it now.';
-        }
-
         function setSaveHomeLabel(v) {
             localStorage.setItem('saveHomeLabel', v.trim());
-            showSaveHomeName();
         }
 
         function showCloudStatus() {
@@ -4041,9 +4023,9 @@
                         const [h] = await window.showOpenFilePicker({ multiple: false });
                         await idbPut('saveHome', h);
                         localStorage.setItem('saveHomeLabel', '');
-                        document.getElementById('advSaveHomeLabel').value = '';
-                        await showSaveHomeName();
-                        showDialog('Save Location Set ✓', `Saves now go to the folder with ${h.name}.\n\nType the folder's name in the box if you want it shown here.`);
+                        const box = document.getElementById('advSaveHomeLabel');
+                        box.value = '';
+                        showDialog('Save Location Set ✓', 'Type the new folder name in the box.', () => box.focus());
                     } catch(e) {
                         if (e.name !== 'AbortError') showDialog('Error', e.message);
                     }
@@ -4583,7 +4565,7 @@
                 // No save location yet: this folder becomes it
                 await idbPut('saveHome', fh);
                 if (!quiet) showDialog('Save Location Set ✓',
-                    `Saves go to the folder with ${fh.name} every time.\n\nTo change it or give it a name: Advanced → Save Location.`);
+                    'Saves go to this folder every time.\n\nTo change it or type its name: Advanced → Save Location.');
             }
             return fh;
         }
