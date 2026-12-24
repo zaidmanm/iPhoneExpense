@@ -626,8 +626,15 @@
         .crop-container { max-width: 860px; margin: 24px auto; padding: 24px; background: var(--surface); border-radius: var(--r-xl); box-shadow: var(--sh-lg); }
         .crop-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
         .crop-header h2 { color: var(--void); font-size: 18px; font-weight: 700; }
-        .crop-image-container { max-width: 100%; max-height: 500px; margin-bottom: 18px; background: var(--surface-3); border-radius: var(--r); overflow: hidden; border: 1px solid var(--border); }
+        .crop-image-container { max-width: 100%; margin-bottom: 18px; text-align: center; background: var(--surface-3); border-radius: var(--r); overflow: hidden; border: 1px solid var(--border); }
         .crop-image-container img { max-width: 100%; display: block; }
+        @media (max-width: 600px) {
+            .crop-container { margin: 0 auto; padding: 12px 14px; border-radius: 0; min-height: 100%; }
+            .crop-header { margin-bottom: 10px; padding-bottom: 8px; }
+            .crop-image-container { margin-bottom: 10px; }
+        }
+        .scan-btn-row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+        .scan-btn-row .btn { min-width: 140px; }
         .crop-controls { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-bottom: 16px; }
         .crop-controls .btn { padding: 10px 18px; font-size: 13px; }
         .crop-actions { display: flex; gap: 12px; justify-content: center; padding-top: 16px; border-top: 1px solid var(--border); }
@@ -1133,13 +1140,13 @@
                 <button class="btn btn-rotate" onclick="rotateCropImage(90)">↷ Rotate Right 90°</button>
             </div>
 
-            <div id="statusMessage" style="display:none; margin-top: 10px; padding: 10px; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; color: #92400e; text-align: center; font-weight: 600; font-size: 13px;"></div>
+            <div id="statusMessage" style="display:none; margin-top: 8px; padding: 8px 10px; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; color: #92400e; text-align: center; font-weight: 600; font-size: 13px;"></div>
 
-            <div id="perspectiveControls" style="display:none; margin-top: 15px; padding: 16px; background: var(--blue-pale); border: 1px solid #bfdbfe; border-radius: 10px; text-align: center;">
-                <p style="margin: 0 0 15px 0; color: var(--blue); font-weight: 600; font-size: 13px;">📍 Drag any corner that isn't on the receipt's corner, then tap Apply</p>
-                <div style="display: flex; flex-direction: column; align-items: center; gap: 10px;">
-                    <button class="btn btn-success" style="width: 200px;" onclick="applyPerspectiveCorrection()">✓ Apply & Save</button>
-                    <button class="btn btn-secondary" style="width: 200px;" id="scanCancelBtn" onclick="scanCancelOrKeep()">Cancel</button>
+            <div id="perspectiveControls" style="display:none; margin-top: 10px; padding: 10px 12px; background: var(--blue-pale); border: 1px solid #bfdbfe; border-radius: 10px; text-align: center;">
+                <p id="scanHint" style="margin: 0 0 10px 0; color: var(--blue); font-weight: 600; font-size: 13px;">📍 Drag any corner that isn't on the receipt's corner, then tap Apply</p>
+                <div class="scan-btn-row">
+                    <button class="btn btn-success" onclick="applyPerspectiveCorrection()">✓ Apply & Save</button>
+                    <button class="btn btn-secondary" id="scanCancelBtn" onclick="scanCancelOrKeep()">Cancel</button>
                 </div>
             </div>
 
@@ -1965,9 +1972,11 @@
 
             currentCropExpenseId = expenseId;
             const cropImage = document.getElementById('cropImage');
+            cropImage.onload = function() { cropImage.onload = null; scanFitImage(); };
             cropImage.src = receiptImages[expenseId];
 
             document.getElementById('cropModal').classList.add('show');
+            if (cropImage.complete && cropImage.naturalWidth) scanFitImage();
         }
 
         function closeCropModal() {
@@ -1978,6 +1987,7 @@
             }
             currentCropExpenseId = null;
             scanAutoMode = false;
+            scanScreenShot = false;
         }
 
         function rotateCropImage(degrees) {
@@ -2002,6 +2012,7 @@
                 
                 const rotatedRaw = canvas.toDataURL('image/jpeg', 0.95);
                 compressImage(rotatedRaw, 1800, 0.88, function(rotatedImage) {
+                    cropImage.onload = function() { cropImage.onload = null; scanFitImage(); };
                     cropImage.src = rotatedImage;
                     receiptImages[currentCropExpenseId] = rotatedImage;
                     
@@ -2609,6 +2620,23 @@
             return out;
         }
 
+        // Share of pixels whose 3x3 neighbourhood is perfectly flat (screens have big flat areas, photos have sensor noise)
+        function scanFlatShare(src) {
+            const maxSide = 1200, s = Math.min(1, maxSide / Math.max(src.cols, src.rows));
+            const small = new cv.Mat(), gray = new cv.Mat(), hi = new cv.Mat(), lo = new cv.Mat(), k = cv.Mat.ones(3, 3, cv.CV_8U);
+            try {
+                if (s < 1) cv.resize(src, small, new cv.Size(Math.round(src.cols * s), Math.round(src.rows * s)), 0, 0, cv.INTER_NEAREST);
+                else src.copyTo(small);
+                cv.cvtColor(small, gray, small.channels() === 4 ? cv.COLOR_RGBA2GRAY : cv.COLOR_RGB2GRAY);
+                cv.dilate(gray, hi, k); cv.erode(gray, lo, k);
+                cv.subtract(hi, lo, hi);            // local range
+                cv.threshold(hi, hi, 0, 255, cv.THRESH_BINARY_INV); // range 0 -> 255
+                return cv.countNonZero(hi) / (gray.rows * gray.cols);
+            } finally { small.delete(); gray.delete(); hi.delete(); lo.delete(); k.delete(); }
+        }
+        // Photos of paper score about 0.06-0.13, app screenshots with a photo in them 0.4-0.47, plain screenshots 0.7
+        function scanIsScreenImage(src) { return scanFlatShare(src) > 0.5; }
+
         // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
         function scanReadParts(text) {
             const money = /(?:\$\s*)?(\d{1,5}(?:,\d{3})*[.,]\s?\d{2})(?!\d)/g;
@@ -2661,6 +2689,7 @@
         // ── Receipt scanning flow ──────────────────────────────────────────────────
         // After a photo: the corner screen opens with the corners found, the user drags any
         // that are off, Apply makes a clean black-and-white scan, then the amount is read.
+        let scanScreenShot = false; // the picture is a screenshot: plain rectangular crop + shrink
         let scanAutoMode = false;   // corner screen opened right after taking a photo
 
         const SCAN_OCR = {
@@ -2717,7 +2746,7 @@
             const src = cv.imread(c);
             let turn = 0;
             try {
-                if (scanTextAxis(src) === 'vertical') {
+                if (!scanIsScreenImage(src) && scanTextAxis(src) === 'vertical') {
                     showStatus('⏳ Turning the receipt upright…', 'info');
                     turn = await scanUprightTurn(src, scanCountWords);
                 }
@@ -2760,6 +2789,13 @@
                 t.width = img.naturalWidth; t.height = img.naturalHeight;
                 t.getContext('2d').drawImage(img, 0, 0);
                 src = cv.imread(t);
+                scanScreenShot = scanIsScreenImage(src);
+                if (scanScreenShot) {
+                    const m = 2;
+                    corners = [{ x: m, y: m }, { x: canvas.width - m, y: m },
+                               { x: canvas.width - m, y: canvas.height - m }, { x: m, y: canvas.height - m }];
+                    return true;
+                }
                 const found = scanFindCorners(src);
                 if (!found) return false;
                 const sx = canvas.width / img.naturalWidth, sy = canvas.height / img.naturalHeight;
@@ -2875,6 +2911,23 @@
             }
         }
 
+        // Fits the whole picture on screen with the buttons under it (tall gallery pictures and screenshots too)
+        function scanFitImage() {
+            const img = document.getElementById('cropImage');
+            const box = document.querySelector('#cropModal .crop-container');
+            if (!img || !box) return;
+            img.style.width = 'auto';
+            img.style.maxWidth = '100%';
+            img.style.margin = '0 auto';
+            img.style.maxHeight = 'none';
+            const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+            const cs = getComputedStyle(box);
+            const outer = (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+            const rest = box.getBoundingClientRect().height - img.getBoundingClientRect().height;
+            img.style.maxHeight = Math.max(160, Math.floor(vh - rest - outer - 6)) + 'px';
+            document.getElementById('cropModal').scrollTop = 0;
+        }
+
         function togglePerspectiveMode() {
             perspectiveMode = true;
             
@@ -2896,6 +2949,12 @@
             
             // Function to setup canvas once we have valid dimensions
             const setupCanvas = () => {
+                // Show the corner buttons first, then fit the whole picture on screen above them
+                document.getElementById('scanCancelBtn').textContent = scanAutoMode ? 'Keep Original' : 'Cancel';
+                document.getElementById('perspectiveControls').style.display = 'block';
+                document.getElementById('cropControls').style.display = 'none';
+                document.getElementById('cropActions').style.display = 'none';
+                scanFitImage();
                 // Try multiple methods to get dimensions
                 const imgRect = cropImage.getBoundingClientRect();
                 let displayWidth = Math.floor(imgRect.width);
@@ -2947,7 +3006,11 @@
                 // Draw the corners
                 try {
                     drawCorners(ctx, canvas);
-                    showStatus(autoFound ? '✓ Corners found. Drag any that are off.' : 'Drag the corners to the receipt edges', 'success');
+                    document.getElementById('scanHint').textContent = scanScreenShot
+                        ? '✂️ Drag a corner to trim the box, then tap Apply to shrink and save'
+                        : "📍 Drag any corner that isn't on the receipt's corner, then tap Apply";
+                    showStatus(scanScreenShot ? '✓ Screenshot: the whole picture is in the box.'
+                        : autoFound ? '✓ Corners found. Drag any that are off.' : 'Drag the corners to the receipt edges', 'success');
                 } catch (e) {
                     showStatus('❌ Drawing failed: ' + e.message, 'error');
                     return false;
@@ -3279,10 +3342,7 @@
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
             
-            corners[selectedCorner] = {
-                x: Math.max(0, Math.min(canvas.width, x)),
-                y: Math.max(0, Math.min(canvas.height, y))
-            };
+            scanMoveCorner(selectedCorner, x, y, canvas);
             
             const ctx = canvas.getContext('2d');
             drawCorners(ctx, canvas);
@@ -3298,13 +3358,24 @@
             const x = touch.clientX - rect.left;
             const y = touch.clientY - rect.top;
             
-            corners[selectedCorner] = {
-                x: Math.max(0, Math.min(canvas.width, x)),
-                y: Math.max(0, Math.min(canvas.height, y))
-            };
+            scanMoveCorner(selectedCorner, x, y, canvas);
             
             const ctx = canvas.getContext('2d');
             drawCorners(ctx, canvas);
+        }
+
+        // Moves one corner. For a screenshot the box stays a rectangle (its neighbours follow).
+        function scanMoveCorner(i, x, y, canvas) {
+            x = Math.max(0, Math.min(canvas.width, x));
+            y = Math.max(0, Math.min(canvas.height, y));
+            if (!scanScreenShot) { corners[i] = { x, y }; return; }
+            const o = corners[(i + 2) % 4], MIN = 40;
+            if (i === 0 || i === 3) x = Math.min(x, o.x - MIN); else x = Math.max(x, o.x + MIN);
+            if (i === 0 || i === 1) y = Math.min(y, o.y - MIN); else y = Math.max(y, o.y + MIN);
+            corners[i] = { x, y };
+            const sameY = [1, 0, 3, 2][i], sameX = [3, 2, 1, 0][i];
+            corners[sameY] = { x: corners[sameY].x, y };
+            corners[sameX] = { x, y: corners[sameX].y };
         }
 
         function stopDraggingCorner() {
@@ -3358,15 +3429,52 @@
                 const tempCtx = tempCanvas.getContext('2d');
                 tempCtx.drawImage(cropImage, 0, 0);
                 
-                let src = cv.imread(tempCanvas);
                 const expId = currentCropExpenseId;
+                if (scanScreenShot) {
+                    // Screenshot: plain crop + shrink, no straightening or paper clean-up
+                    const xs = srcCorners.map(c => c.x), ys = srcCorners.map(c => c.y);
+                    const x0 = Math.max(0, Math.round(Math.min(...xs))), y0 = Math.max(0, Math.round(Math.min(...ys)));
+                    const x1 = Math.min(cropImage.naturalWidth, Math.round(Math.max(...xs)));
+                    const y1 = Math.min(cropImage.naturalHeight, Math.round(Math.max(...ys)));
+                    scanSaveImage(expId, scanShrinkScreen(tempCanvas, x0, y0, x1 - x0, y1 - y0));
+                    return;
+                }
+                let src = cv.imread(tempCanvas);
                 const bin = scanWarpClean(src, scanOrderQuad(srcCorners));
                 src.delete();
                 const outputCanvas = document.createElement('canvas');
                 cv.imshow(outputCanvas, bin);
                 bin.delete();
                 // Smooth grayscale scan: JPEG keeps it small (about 40-90 KB)
-                const correctedImage = outputCanvas.toDataURL('image/jpeg', 0.75);
+                scanSaveImage(expId, outputCanvas.toDataURL('image/jpeg', 0.75));
+            } catch (e) {
+                showStatus('❌ Correction failed - ' + e.message, 'error');
+                setTimeout(() => {
+                    cancelPerspectiveMode();
+                }, 2000);
+            }
+        }
+
+        // Crops a screenshot and shrinks it: gray, at most 900 px wide, JPEG
+        function scanShrinkScreen(fromCanvas, x, y, w, h) {
+            const s = Math.min(1, 900 / w);
+            const out = document.createElement('canvas');
+            out.width = Math.max(1, Math.round(w * s)); out.height = Math.max(1, Math.round(h * s));
+            const ctx = out.getContext('2d');
+            ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(fromCanvas, x, y, w, h, 0, 0, out.width, out.height);
+            const d = ctx.getImageData(0, 0, out.width, out.height), p = d.data;
+            for (let i = 0; i < p.length; i += 4) {
+                const g = Math.round(0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]);
+                p[i] = p[i + 1] = p[i + 2] = g;
+            }
+            ctx.putImageData(d, 0, 0);
+            return out.toDataURL('image/jpeg', 0.72);
+        }
+
+        // Saves the finished picture, shows it, backs it up and reads the amount
+        function scanSaveImage(expId, correctedImage) {
+            try {
                 receiptImages[expId] = correctedImage;
                 const preview = document.getElementById(`preview-${expId}`);
                 if (preview) {
@@ -3395,6 +3503,7 @@
 
         function cancelPerspectiveMode() {
             perspectiveMode = false;
+            scanScreenShot = false;
             selectedCorner = null;
             corners = [];
             
