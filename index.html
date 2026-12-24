@@ -2172,7 +2172,8 @@
             }
             // Not sure it's the receipt: the caller starts from a plain box instead
             if (!best || bestScore < 0.9) return null;
-            return best.quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
+            const quad = best.quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
+            return scanRefineTop(src, quad);
         }
 
         // Tilt of the printed text rows, in degrees (positive = turn counter-clockwise to level).
@@ -2291,18 +2292,23 @@
         // Returns {mapX, mapY} for cv.remap, or null when there aren't enough lines to go by.
         function scanDewarpMaps(lines, W, H) {
             if (lines.length < 4) return null;
-            // Slope at every height: follow the lines, smoothed with their neighbours
-            const pts = lines.map((l, i) => {
-                const nb = lines.slice(Math.max(0, i - 1), i + 2).map(m => m.s).sort((a, b) => a - b);
-                return { y: l.y, s: nb[Math.floor(nb.length / 2)] };
-            });
-            const slopeAt = y => {
-                if (y <= pts[0].y) return pts[0].s;
-                if (y >= pts[pts.length - 1].y) return pts[pts.length - 1].s;
-                let i = 1; while (pts[i].y < y) i++;
-                const p = pts[i - 1], n = pts[i], t = (y - p.y) / (n.y - p.y);
-                return p.s + t * (n.s - p.s);
-            };
+            // Slope at every height: a smooth straight-line trend from top to bottom, fitted through the
+            // lines' slopes (lines on a fold that disagree with the rest are left out), so the picture
+            // never gets pulled out of shape locally
+            let use = lines.map(l => ({ y: l.y, s: l.s, w: l.w }));
+            let ka = 0, kb = 0;
+            for (let pass = 0; pass < 3 && use.length >= 3; pass++) {
+                const sw = use.reduce((t, p) => t + p.w, 0);
+                const my = use.reduce((t, p) => t + p.w * p.y, 0) / sw, ms = use.reduce((t, p) => t + p.w * p.s, 0) / sw;
+                let num = 0, den = 0;
+                use.forEach(p => { num += p.w * (p.y - my) * (p.s - ms); den += p.w * (p.y - my) ** 2; });
+                kb = den ? num / den : 0; ka = ms - kb * my;
+                const res = use.map(p => Math.abs(p.s - (ka + kb * p.y)));
+                const lim = Math.max(0.01, [...res].sort((x, y) => x - y)[Math.floor(res.length * 0.7)] * 1.5);
+                use = use.filter((p, i) => res[i] <= lim);
+            }
+            const maxS = Math.tan(8 * Math.PI / 180);
+            const slopeAt = y => Math.max(-maxS, Math.min(maxS, ka + kb * y));
             // Left text edge: lines that start near the leftmost start
             const minLeft = Math.min(...lines.map(l => l.left));
             const leftPts = lines.filter(l => l.left < minLeft + W * 0.06).map(l => ({ y: l.y, x: l.left }));
@@ -2335,6 +2341,66 @@
             const edge = leftPts.length >= 3 ? scanFitXofY(leftPts) : { b: 0 };
             const H = bin.rows, part = (a, b) => { const L = lines.filter(l => l.y >= a * H && l.y < b * H); return L.length ? +(L.reduce((s, l) => s + deg(l.s), 0) / L.length).toFixed(2) : null; };
             return { lines: lines.length, avgDeg: +avg.toFixed(2), worstDeg: +worst.toFixed(2), topDeg: part(0, 1/3), midDeg: part(1/3, 2/3), bottomDeg: part(2/3, 1.01), leftLeanDeg: +deg(edge.b).toFixed(2) };
+        }
+
+        // Torn or folded tops are common. Move the top two corners down to a line just above the first
+        // printed rows, running parallel to them, between the side edges. Bottom corners stay.
+        function scanRefineTop(src, quad) {
+            const W = 600;
+            const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+            const ratio = Math.max(d(quad[0], quad[3]), d(quad[1], quad[2])) / Math.max(1, Math.max(d(quad[0], quad[1]), d(quad[3], quad[2])));
+            const H = Math.max(200, Math.min(3000, Math.round(W * ratio)));
+            const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, quad.flatMap(p => [p.x, p.y]));
+            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+            const M = cv.getPerspectiveTransform(srcTri, dstTri), Minv = cv.getPerspectiveTransform(dstTri, srcTri);
+            const warped = new cv.Mat(), gray = new cv.Mat(), bin = new cv.Mat();
+            try {
+                cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_AREA, cv.BORDER_REPLICATE);
+                cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+                cv.adaptiveThreshold(gray, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 25, 12);
+                // Printed lines away from the paper's edges
+                const band = W * 0.04;
+                const lines = scanTextLines(bin).filter(l => l.left > band && l.right < W - band && l.y > H * 0.01);
+                if (lines.length < 3) return quad;
+                const first = lines.slice(0, 3);
+                const hs = lines.map(l => l.h).sort((a, b) => a - b), lineH = hs[Math.floor(hs.length / 2)];
+                const sl = first.map(l => l.s).sort((a, b) => a - b)[1];             // middle slope of the top rows
+                // First printed row (big titles included): the highest spot where several characters start together
+                const inv = new cv.Mat(), labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
+                cv.bitwise_not(bin, inv);
+                const n = cv.connectedComponentsWithStats(inv, labels, stats, cents, 8, cv.CV_32S);
+                const chars = [];
+                for (let i = 1; i < n; i++) {
+                    const x = stats.intAt(i, cv.CC_STAT_LEFT), y = stats.intAt(i, cv.CC_STAT_TOP);
+                    const w = stats.intAt(i, cv.CC_STAT_WIDTH), h = stats.intAt(i, cv.CC_STAT_HEIGHT);
+                    if (x <= band || x + w >= W - band || y <= 2) continue;              // torn edge, background
+                    if (h < lineH * 0.3 || h > lineH * 4 || w > W * 0.4) continue;       // specks, edge lines
+                    chars.push({ x: x + w / 2, h, top: y + sl * (W / 2 - (x + w / 2)) });  // top, as if the row were level
+                }
+                [inv, labels, stats, cents].forEach(m => m.delete());
+                chars.sort((a, b) => a.top - b.top);
+                let rowTop = null;
+                for (let i = 0; i < chars.length && rowTop === null; i++) {
+                    const win = Math.max(lineH * 1.2, chars[i].h * 0.7);   // capitals and small letters of one row start at different heights
+                    const together = chars.filter(c => c.top >= chars[i].top && c.top <= chars[i].top + win).length;
+                    if (together >= 4) rowTop = chars[i].top;
+                }
+                if (rowTop === null) rowTop = first[0].y - first[0].h / 2;
+                const yMid = rowTop - Math.max(lineH * 1.5, H * 0.025);               // just above the first row
+                if (yMid < H * 0.02) return quad;                                      // already tight: leave as is
+                const yL = yMid + sl * (0 - W / 2), yR = yMid + sl * (W - W / 2);
+                if (yL < 0 || yR < 0 || yL > H * 0.5 || yR > H * 0.5) return quad;
+                const pts = cv.matFromArray(2, 1, cv.CV_32FC2, [0, yL, W, yR]), back = new cv.Mat();
+                cv.perspectiveTransform(pts, back, Minv);
+                const out = [{ x: back.data32F[0], y: back.data32F[1] }, { x: back.data32F[2], y: back.data32F[3] }, quad[2], quad[3]];
+                pts.delete(); back.delete();
+                return out;
+            } catch (e) {
+                console.warn('Top corner refinement failed:', e);
+                return quad;
+            } finally {
+                [srcTri, dstTri, M, Minv, warped, gray, bin].forEach(m => m.delete());
+            }
         }
 
         function scanWarpClean(src, corners) {
