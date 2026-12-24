@@ -2033,7 +2033,7 @@
 
         // ── Receipt scanner (OpenCV) ───────────────────────────────────────────────
         // scanFindCorners(src)        → 4 corners [{x,y}] in src pixels (TL, TR, BR, BL) or null
-        // scanWarpClean(src, corners) → black-and-white, straightened receipt (cv.Mat, 1 channel)
+        // scanWarpClean(src, corners) → straightened, cleaned grayscale receipt (cv.Mat, 1 channel)
         // src is an RGBA cv.Mat. Callers delete the Mats they get back.
 
         function scanOrderQuad(pts) {
@@ -2202,7 +2202,7 @@
         }
 
         // Box around the printed text, leaving out torn paper edges and specks that touch the border
-        function scanTextBox(bin) {
+        function scanTextBox(bin, alsoPaint) {
             const W = bin.cols, H = bin.rows;
             const inv = new cv.Mat(), labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
             cv.bitwise_not(bin, inv);
@@ -2214,14 +2214,15 @@
                 const x = stats.intAt(i, cv.CC_STAT_LEFT), y = stats.intAt(i, cv.CC_STAT_TOP);
                 const w = stats.intAt(i, cv.CC_STAT_WIDTH), h = stats.intAt(i, cv.CC_STAT_HEIGHT);
                 const a = stats.intAt(i, cv.CC_STAT_AREA);
-                if (a < 12) continue;                                                    // speck
+                if (a <= 4) { drop[i] = 1; continue; }                                   // speck
+                if (a < 12) continue;                                                    // dot (decimal point, period)
                 if (x <= band || y <= band || x + w >= W - band || y + h >= H - band) { drop[i] = 1; continue; }  // paper edge or background
                 if ((w > W * 0.6 && h < 6) || (h > H * 0.07 && w < Math.max(8, W * 0.025))) { drop[i] = 1; continue; }          // long thin line (fold or edge)
                 x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h); kept++;
             }
             // Paint the paper edges and folds white so they don't show as black lines
-            const L = labels.data32S, B = bin.data;
-            for (let p = 0; p < L.length; p++) if (drop[L[p]]) B[p] = 255;
+            const L = labels.data32S, B = bin.data, P = alsoPaint ? alsoPaint.data : null;
+            for (let p = 0; p < L.length; p++) if (drop[L[p]]) { B[p] = 255; if (P) P[p] = 255; }
             [inv, labels, stats, cents].forEach(m => m.delete());
             if (kept < 5 || x1 <= x0 || y1 <= y0) return null;
             const pad = Math.round(W * 0.04);
@@ -2236,24 +2237,24 @@
             const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
             const wSrc = Math.max(d(corners[0], corners[1]), d(corners[3], corners[2]));
             const hSrc = Math.max(d(corners[0], corners[3]), d(corners[1], corners[2]));
-            // Sharp enough to read, small enough to store: about 800 px wide, at most 2600 px tall
-            let W = Math.round(Math.min(800, Math.max(500, wSrc)));
+            // Sharp enough to read, small enough to store: about 900 px wide, at most 2800 px tall
+            let W = Math.round(Math.min(900, Math.max(500, wSrc)));
             let H = Math.round(W * hSrc / wSrc);
-            if (H > 2600) { W = Math.round(W * 2600 / H); H = 2600; }
+            if (H > 2800) { W = Math.round(W * 2800 / H); H = 2800; }
 
             const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
             const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
             const M = cv.getPerspectiveTransform(srcTri, dstTri);
-            const warped = new cv.Mat(), gray = new cv.Mat(), bg = new cv.Mat(), norm = new cv.Mat(), bin = new cv.Mat();
+            const warped = new cv.Mat(), gray = new cv.Mat(), bg = new cv.Mat(), norm = new cv.Mat(), bin = new cv.Mat(), out = new cv.Mat();
             try {
-                cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+                cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
                 cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
                 // Fine-tune with the printed lines: turn so the text rows come out level
                 const tilt = scanTextAngle(gray);
                 if (Math.abs(tilt) >= 0.3) {
                     const R = cv.getRotationMatrix2D(new cv.Point(W / 2, H / 2), tilt, 1);
                     const turned = new cv.Mat();
-                    cv.warpAffine(gray, turned, R, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+                    cv.warpAffine(gray, turned, R, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
                     turned.copyTo(gray); turned.delete(); R.delete();
                 }
                 // Even out shadows: estimate the paper brightness without the text, then divide it out
@@ -2263,25 +2264,33 @@
                 kernel.delete();
                 cv.medianBlur(bg, bg, 21);
                 cv.divide(gray, bg, norm, 255);
-                // Clean black text on white
+                // Black-and-white copy, only used to find the text and the paper edges
                 const block = Math.max(15, Math.round(W / 30)) | 1;
                 cv.adaptiveThreshold(norm, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
-                cv.medianBlur(bin, bin, 3);
-                // White out a thin frame so leftover background at the edges doesn't show as black lines
-                cv.rectangle(bin, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), Math.max(6, Math.round(W / 60)));
+                // The picture we keep: smooth grayscale, paper pure white, text solid dark, edges of letters soft
+                cv.medianBlur(norm, norm, 3);                        // removes single-pixel specks
+                const hi = 228, lo = 110;                           // lighter than hi -> white, darker than lo -> black
+                const alpha = 255 / (hi - lo);
+                cv.convertScaleAbs(norm, out, alpha, -lo * alpha);
             } finally {
                 srcTri.delete(); dstTri.delete(); M.delete(); warped.delete(); gray.delete(); bg.delete(); norm.delete();
             }
-            // Trim to the printed text: drops the blank top margin and torn tips outside the text
+            // Trim to the printed text and paint torn edges, folds and specks white
             try {
-                const box = scanTextBox(bin);
+                const box = scanTextBox(bin, out);
+                const f = Math.max(6, Math.round(W / 60));
+                if (!box) cv.rectangle(out, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), f);
+                bin.delete();
                 if (box) {
-                    const roi = bin.roi(box), trimmed = roi.clone();
-                    roi.delete(); bin.delete();
+                    const roi = out.roi(box), trimmed = roi.clone();
+                    roi.delete(); out.delete();
+                    // The margin around the text is blank paper: make it pure white (clears smudges at torn edges)
+                    const band = Math.round(W * 0.025);
+                    cv.rectangle(trimmed, new cv.Point(0, 0), new cv.Point(trimmed.cols - 1, trimmed.rows - 1), new cv.Scalar(255), 2 * band);
                     return trimmed;
                 }
             } catch (e) { console.warn('Trim failed:', e); }
-            return bin;
+            return out;
         }
 
         // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
@@ -2980,8 +2989,8 @@
                 const outputCanvas = document.createElement('canvas');
                 cv.imshow(outputCanvas, bin);
                 bin.delete();
-                // Black and white keeps far smaller as PNG than as JPEG, and stays sharp
-                const correctedImage = outputCanvas.toDataURL('image/png');
+                // Smooth grayscale scan: JPEG keeps it small (about 40-90 KB)
+                const correctedImage = outputCanvas.toDataURL('image/jpeg', 0.75);
                 receiptImages[expId] = correctedImage;
                 const preview = document.getElementById(`preview-${expId}`);
                 if (preview) {
