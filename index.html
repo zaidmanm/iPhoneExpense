@@ -2175,6 +2175,32 @@
             return best.quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
         }
 
+        // Tilt of the printed text rows, in degrees (positive = turn counter-clockwise to level).
+        // Tries small turns and keeps the one where the text rows line up best.
+        function scanTextAngle(gray) {
+            const w = 400, h = Math.max(1, Math.round(gray.rows * w / gray.cols));
+            const small = new cv.Mat(), bin = new cv.Mat(), rot = new cv.Mat(), rows = new cv.Mat();
+            cv.resize(gray, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+            cv.adaptiveThreshold(small, bin, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, 25, 15);
+            const center = new cv.Point(w / 2, h / 2);
+            const sharpness = a => {
+                const M = cv.getRotationMatrix2D(center, a, 1);
+                cv.warpAffine(bin, rot, M, new cv.Size(w, h), cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+                M.delete();
+                cv.reduce(rot, rows, 1, cv.REDUCE_SUM, cv.CV_32F);
+                const d = rows.data32F; let s = 0;
+                for (let i = 1; i < d.length; i++) { const x = d[i] - d[i - 1]; s += x * x; }
+                return s;
+            };
+            let best = 0, bestS = -1;
+            try {
+                for (let a = -6; a <= 6.001; a += 0.5) { const s = sharpness(a); if (s > bestS) { bestS = s; best = a; } }
+                const c = best;
+                for (let a = c - 0.4; a <= c + 0.401; a += 0.1) { const s = sharpness(a); if (s > bestS) { bestS = s; best = a; } }
+            } finally { [small, bin, rot, rows].forEach(m => m.delete()); }
+            return Math.round(best * 10) / 10;
+        }
+
         function scanWarpClean(src, corners) {
             const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
             const wSrc = Math.max(d(corners[0], corners[1]), d(corners[3], corners[2]));
@@ -2191,6 +2217,14 @@
             try {
                 cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
                 cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+                // Fine-tune with the printed lines: turn so the text rows come out level
+                const tilt = scanTextAngle(gray);
+                if (Math.abs(tilt) >= 0.3) {
+                    const R = cv.getRotationMatrix2D(new cv.Point(W / 2, H / 2), tilt, 1);
+                    const turned = new cv.Mat();
+                    cv.warpAffine(gray, turned, R, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+                    turned.copyTo(gray); turned.delete(); R.delete();
+                }
                 // Even out shadows: estimate the paper brightness without the text, then divide it out
                 const k = Math.max(9, Math.round(W / 50)) | 1;
                 const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k));
@@ -2203,7 +2237,7 @@
                 cv.adaptiveThreshold(norm, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
                 cv.medianBlur(bin, bin, 3);
                 // White out a thin frame so leftover background at the edges doesn't show as black lines
-                cv.rectangle(bin, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), Math.max(4, Math.round(W / 120)));
+                cv.rectangle(bin, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), Math.max(6, Math.round(W / 60)));
             } finally {
                 srcTri.delete(); dstTri.delete(); M.delete(); warped.delete(); gray.delete(); bg.delete(); norm.delete();
             }
