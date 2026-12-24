@@ -617,6 +617,8 @@
         .payment-container { max-width: 520px; margin: 0 auto; min-height: 100vh; background: var(--bg); display: flex; flex-direction: column; }
         .payment-header { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; background: var(--void); position: sticky; top: 0; z-index: 10; }
         .payment-header h2 { color: white; font-size: 16px; font-weight: 700; margin: 0; }
+        .payment-sticky-top { position: sticky; top: 0; z-index: 10; }
+        .payment-sticky-top .payment-header { position: static; }
         .payment-summary { display: flex; align-items: center; justify-content: space-between; padding: 11px 20px; background: var(--amber-pale); border-bottom: 1.5px solid var(--amber-dim); font-size: 13px; font-weight: 600; color: var(--amber); }
         .payment-list { flex: 1; overflow-y: auto; padding: 10px 12px; }
         .payment-empty { text-align: center; padding: 40px 20px; color: var(--ash); font-size: 14px; }
@@ -1143,17 +1145,20 @@
     <!-- Payment Tracking Modal -->
     <div class="payment-tracking-modal" id="paymentModal">
         <div class="payment-container">
-            <div class="payment-header">
-                <h2>💰 Payment Tracking</h2>
-                <button class="btn btn-secondary" onclick="closePaymentTracking()">Close</button>
+            <!-- Black bar and Total Outstanding stay together at the top while the list scrolls -->
+            <div class="payment-sticky-top">
+                <div class="payment-header">
+                    <h2>💰 Payment Tracking</h2>
+                    <button class="btn btn-secondary" onclick="closePaymentTracking()">Close</button>
+                </div>
+
+                <div class="payment-summary" style="margin-top:0;">
+                    <span>Total Outstanding:</span>
+                    <span id="paymentTotalOwed">$0.00</span>
+                </div>
             </div>
 
-            <div class="payment-summary" style="margin-bottom:14px; margin-top:0;">
-                <span>Total Outstanding:</span>
-                <span id="paymentTotalOwed">$0.00</span>
-            </div>
-            
-            <div class="payment-list" id="paymentList">
+            <div class="payment-list" id="paymentList" style="padding-top:24px;">
                 <div class="payment-empty">No reports submitted yet</div>
             </div>
         </div>
