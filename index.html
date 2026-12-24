@@ -2651,7 +2651,7 @@
         // Share of pixels whose 3x3 neighbourhood is perfectly flat (screens have big flat areas, photos have sensor noise)
         function scanFlatShare(src) {
             const maxSide = 1200, s = Math.min(1, maxSide / Math.max(src.cols, src.rows));
-            const small = new cv.Mat(), gray = new cv.Mat(), hi = new cv.Mat(), lo = new cv.Mat(), k = cv.Mat.ones(3, 3, cv.CV_8U);
+            const small = new cv.Mat(), gray = new cv.Mat(), hi = new cv.Mat(), lo = new cv.Mat(), k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
             try {
                 if (s < 1) cv.resize(src, small, new cv.Size(Math.round(src.cols * s), Math.round(src.rows * s)), 0, 0, cv.INTER_NEAREST);
                 else src.copyTo(small);
@@ -2663,7 +2663,9 @@
             } finally { small.delete(); gray.delete(); hi.delete(); lo.delete(); k.delete(); }
         }
         // Photos of paper score about 0.06-0.13, app screenshots with a photo in them 0.4-0.47, plain screenshots 0.7
-        function scanIsScreenImage(src) { return scanFlatShare(src) > 0.5; }
+        function scanIsScreenImage(src) {
+            try { return scanFlatShare(src) > 0.5; } catch (e) { console.warn('Screenshot check failed:', e); return false; }
+        }
 
         // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
         function scanReadParts(text) {
@@ -2818,7 +2820,9 @@
         }
 
         // Replaces the default corners with the receipt's corners when they can be found
+        let scanLastError = '';
         function scanAutoCorners(img, canvas) {
+            scanLastError = '';
             if (!openCvReady || !window.cv || !cv.Mat) return false;
             let src = null;
             try {
@@ -2843,6 +2847,7 @@
                 return true;
             } catch (e) {
                 console.warn('Corner finding failed:', e);
+                scanLastError = (e && (e.message || e.name)) || String(e);
                 return false;
             } finally { if (src) src.delete(); }
         }
@@ -2918,10 +2923,20 @@
                 const img = await scanLoadImage(dataUrl);
                 // Two readings at different sizes; they are cross-checked to pick the total
                 const texts = [];
-                for (const f of [1, 0.66]) {
-                    const { data } = await worker.recognize(scanScaledCanvas(img, f));
-                    texts.push(data.text || '');
+                let flip = false;
+                const first = (await worker.recognize(scanScaledCanvas(img, 1))).data;
+                if (scanClearWords(first) < 12) {
+                    // Hardly any readable words: maybe the receipt is upside down
+                    const turned = (await worker.recognize(scanTurn180(scanScaledCanvas(img, 1)))).data;
+                    if (scanClearWords(turned) >= 12 && scanClearWords(turned) >= 2 * scanClearWords(first)) {
+                        flip = true;
+                        texts.push(turned.text || '');
+                        scanSaveTurned(expenseId, scanTurn180(scanScaledCanvas(img, 1)));
+                    }
                 }
+                if (!flip) texts.push(first.text || '');
+                const second = scanScaledCanvas(img, 0.66);
+                texts.push(((await worker.recognize(flip ? scanTurn180(second) : second)).data.text) || '');
                 const total = scanPickTotal(texts);
                 if (total === null) { scanAmountNote(entry, "Couldn't read the amount. Please type it."); return; }
                 const v = total.toFixed(2);
@@ -2946,6 +2961,35 @@
                 console.warn('Amount reading failed:', e);
                 scanAmountNote(entry, `Couldn't read the amount (${e.message || 'error'}). Please type it.`);
             }
+        }
+
+        // Words the text reader is sure of (used to tell upright from upside down)
+        function scanClearWords(data) {
+            return ((data && data.words) || []).filter(w => w.confidence > 60 && /[A-Za-z0-9]{3,}/.test(w.text)).length;
+        }
+
+        function scanTurn180(canvas) {
+            const c = document.createElement('canvas');
+            c.width = canvas.width; c.height = canvas.height;
+            const ctx = c.getContext('2d');
+            ctx.translate(c.width, c.height);
+            ctx.rotate(Math.PI);
+            ctx.drawImage(canvas, 0, 0);
+            return c;
+        }
+
+        // Saves an upside-down receipt turned the right way up
+        function scanSaveTurned(expenseId, canvas) {
+            const url = canvas.toDataURL('image/jpeg', 0.75);
+            receiptImages[expenseId] = url;
+            const preview = document.getElementById(`preview-${expenseId}`);
+            if (preview) {
+                preview.innerHTML = `<img src="${url}" alt="Receipt" style="cursor: pointer;">`;
+                preview.querySelector('img').addEventListener('click', e => showReceiptModal(url, e));
+            }
+            saveData();
+            clearTimeout(gistSyncTimer);
+            gistSyncTimer = setTimeout(pushToGist, 1500);
         }
 
         // Fits the whole picture on screen with the buttons under it (tall gallery pictures and screenshots too)
@@ -3046,7 +3090,9 @@
                     document.getElementById('scanHint').textContent = scanScreenShot
                         ? '✂️ Drag a corner to trim the box, then tap Apply to shrink and save'
                         : "📍 Drag any corner that isn't on the receipt's corner, then tap Apply";
-                    if (!scanScreenShot && !autoFound && !scanReady())
+                    if (!scanScreenShot && !autoFound && scanLastError)
+                        showStatus('⚠️ Corner finding hit an error (' + scanLastError + '). Drag the corners yourself.', 'error');
+                    else if (!scanScreenShot && !autoFound && !scanReady())
                         showStatus("⚠️ The scanner didn't load (check the connection). Drag the corners yourself, or close and try again.", 'error');
                     else
                         showStatus(scanScreenShot ? '✓ Screenshot: the whole picture is in the box.'
