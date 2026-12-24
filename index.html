@@ -3946,25 +3946,36 @@
             }
 
             const { jsPDF } = window.jspdf;
-            const doc = new jsPDF();
+            // US Letter (8.5 x 11 in), measured in mm. Everything stays inside a
+            // 0.5 in (12.7 mm) printer-safe margin so nothing is cut off on Letter paper.
+            const doc = new jsPDF({ unit: 'mm', format: 'letter', orientation: 'portrait' });
+            const PW = doc.internal.pageSize.getWidth();   // 215.9
+            const PH = doc.internal.pageSize.getHeight();  // 279.4
+            const SAFE = 12.7;                             // 0.5 in
+            const CX = PW / 2;
+            const TOP = SAFE;                              // header starts here
+            const FOOTER_Y = PH - SAFE;                    // last footer line
+            const BOTTOM = FOOTER_Y - 14;                  // content must end above the footer
+            const NEW_PAGE_Y = 20;                         // where content starts on page 2+
+            const TABLE_MARGIN = { left: 20, right: 20, top: NEW_PAGE_Y, bottom: PH - BOTTOM };
 
             // Professional header - INK EFFICIENT (minimal color)
             // Company name at top
             doc.setFontSize(16);
             doc.setTextColor(74, 95, 169);
             doc.setFont(undefined, 'bold');
-            doc.text('ORICS INDUSTRIES', 105, 10, { align: 'center' });
+            doc.text('ORICS INDUSTRIES', CX, TOP + 5, { align: 'center' });
             
             // Thin line separator
             doc.setDrawColor(74, 95, 169);
             doc.setLineWidth(0.5);
-            doc.line(10, 15, 200, 15);
+            doc.line(SAFE, TOP + 9, PW - SAFE, TOP + 9);
             
             // Report title - simple black text
             doc.setFontSize(14);
             doc.setTextColor(0, 0, 0);
             doc.setFont(undefined, 'bold');
-            doc.text('SERVICE EXPENSE REPORT', 105, 22, { align: 'center' });
+            doc.text('SERVICE EXPENSE REPORT', CX, TOP + 16, { align: 'center' });
 
             // Report Info - two-column layout
             // Left column: Technician, Report Number, Service Dates
@@ -3984,11 +3995,11 @@
             // Column positions
             const colL = 20;   // Left col label start
             const colLv = 62;  // Left col value start
-            const colR = 112;  // Right col label start
-            const colRv = 152; // Right col value start
+            const colR = CX + 6;   // Right col label start
+            const colRv = CX + 44; // Right col value start
 
-            let yLeft = 30;
-            let yRight = 30;
+            let yLeft = TOP + 24;
+            let yRight = TOP + 24;
 
             // LEFT: Technician
             doc.setFont(undefined, 'bold');
@@ -4038,7 +4049,7 @@
             // Vertical divider between columns
             doc.setDrawColor(200, 200, 200);
             doc.setLineWidth(0.3);
-            doc.line(108, 28, 108, Math.max(yLeft, yRight) - 2);
+            doc.line(CX + 1, TOP + 22, CX + 1, Math.max(yLeft, yRight) - 2);
 
             // Move yPos past both columns + spacing
             let yPos = Math.max(yLeft, yRight) + 8;
@@ -4046,7 +4057,7 @@
             // Thin separator line before expense sections
             doc.setDrawColor(74, 95, 169);
             doc.setLineWidth(0.4);
-            doc.line(10, yPos - 4, 200, yPos - 4);
+            doc.line(SAFE, yPos - 4, PW - SAFE, yPos - 4);
 
             // Mileage Section
             const miles = parseFloat(document.getElementById('milesDriven').value) || 0;
@@ -4065,7 +4076,7 @@
                     body: [[miles.toFixed(1), `$${rate.toFixed(3)}`, `$${mileageTotal.toFixed(2)}`]],
                     theme: 'grid',
                     headStyles: { fillColor: [26, 35, 126] },
-                    margin: { left: 20, right: 20 }
+                    margin: TABLE_MARGIN
                 });
 
                 yPos = doc.lastAutoTable.finalY + 10;
@@ -4137,7 +4148,7 @@
                         3: { cellWidth: 'auto' },
                         4: { cellWidth: 22, halign: 'right' }
                     },
-                    margin: { left: 20, right: 20 },
+                    margin: TABLE_MARGIN,
                     didParseCell: function(data) {
                         if (data.section === 'body' && subtotalRows.has(data.row.index)) {
                             data.cell.styles.fontStyle = 'bold';
@@ -4156,9 +4167,9 @@
             
             if (cashAdvance > 0 || otherAdvance > 0) {
                 // Check if we need a new page
-                if (yPos > 230) {
+                if (yPos > BOTTOM - 25) {
                     doc.addPage();
-                    yPos = 20;
+                    yPos = NEW_PAGE_Y;
                 }
                 
                 doc.setFontSize(12);
@@ -4180,7 +4191,7 @@
                     body: advanceData,
                     theme: 'grid',
                     headStyles: { fillColor: [26, 35, 126] },
-                    margin: { left: 20, right: 20 }
+                    margin: TABLE_MARGIN
                 });
 
                 yPos = doc.lastAutoTable.finalY + 10;
@@ -4190,30 +4201,30 @@
             const totalAmount = document.getElementById('totalAmount').textContent;
             
             // Only start new page if really no room at all
-            if (yPos > 272) {
+            if (yPos + 12 > BOTTOM) {
                 doc.addPage();
-                yPos = 20;
+                yPos = NEW_PAGE_Y;
             }
             
             // TOTAL - ink efficient with just a border
             doc.setDrawColor(0, 0, 0);
             doc.setLineWidth(0.5);
-            doc.rect(20, yPos, 170, 12);
+            doc.rect(20, yPos, PW - 40, 12);
             doc.setTextColor(0, 0, 0);
             doc.setFontSize(12);
             doc.setFont(undefined, 'bold');
             doc.text('TOTAL EXPENSES:', 25, yPos + 8);
-            doc.text(totalAmount, 185, yPos + 8, { align: 'right' });
+            doc.text(totalAmount, PW - 25, yPos + 8, { align: 'right' });
 
             yPos += 20;
 
             // Add receipt images if they exist
             const receiptIds = Object.keys(receiptImages);
             if (receiptIds.length > 0) {
-                // Check if we need a new page
-                if (yPos > 200) {
+                // Room for the heading plus one row of receipts, or start a new page
+                if (yPos + 10 + 3 + 100 > BOTTOM) {
                     doc.addPage();
-                    yPos = 20;
+                    yPos = NEW_PAGE_Y;
                 }
 
                 doc.setFontSize(12);
@@ -4258,9 +4269,10 @@
                                 yPos += maxHeightInRow + spacing + 10;
                                 maxHeightInRow = 0;
                                 
-                                if (yPos > 220) {
+                                // Whole next row must fit above the footer
+                                if (yPos + 3 + maxHeight > BOTTOM) {
                                     doc.addPage();
-                                    yPos = 20;
+                                    yPos = NEW_PAGE_Y + 5;
                                 }
                             }
 
@@ -4316,9 +4328,9 @@
                 doc.setPage(i);
                 doc.setTextColor(150, 150, 150);
                 doc.setFontSize(8);
-                doc.text('ORICS INDUSTRIES - Service Report', 105, 285, { align: 'center' });
-                doc.text(`Generated on ${new Date().toLocaleDateString()} at ${new Date().toLocaleTimeString()}`, 105, 290, { align: 'center' });
-                doc.text(`Page ${i} of ${pageCount}`, 105, 295, { align: 'center' });
+                doc.text('ORICS INDUSTRIES - Service Report', CX, FOOTER_Y - 8, { align: 'center' });
+                doc.text(`Generated on ${new Date().toLocaleDateString()} at ${new Date().toLocaleTimeString()}`, CX, FOOTER_Y - 4, { align: 'center' });
+                doc.text(`Page ${i} of ${pageCount}`, CX, FOOTER_Y, { align: 'center' });
             }
 
             // Capture PDF data and trigger file picker saves (PDF first, then JSON report file)
