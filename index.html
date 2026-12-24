@@ -2062,7 +2062,7 @@
             for (let i = 0; i < contours.size(); i++) {
                 const c = contours.get(i);
                 const area = cv.contourArea(c);
-                if (area < imgArea * 0.12 || area > imgArea * 0.97) { c.delete(); continue; }
+                if (area < imgArea * 0.04 || area > imgArea * 0.98) { c.delete(); continue; }
                 const hull = new cv.Mat();
                 cv.convexHull(c, hull, false, true);
                 const peri = cv.arcLength(hull, true);
@@ -2084,37 +2084,95 @@
             contours.delete(); hier.delete();
         }
 
+        // Smallest corner angle of a quad, in degrees (a squashed shape is not a receipt)
+        function scanMinAngle(q) {
+            let m = 180;
+            for (let i = 0; i < 4; i++) {
+                const p = q[(i + 3) % 4], c = q[i], n = q[(i + 1) % 4];
+                const a1 = Math.atan2(p.y - c.y, p.x - c.x), a2 = Math.atan2(n.y - c.y, n.x - c.x);
+                let d = Math.abs(a1 - a2) * 180 / Math.PI; if (d > 180) d = 360 - d;
+                m = Math.min(m, d);
+            }
+            return m;
+        }
+
+        // How much a quad looks like a receipt: bright, colorless paper that stands out from its surroundings
+        function scanScoreQuad(f, hsv, sw, sh) {
+            const q = f.quad, qa = scanQuadArea(q), frac = qa / (sw * sh);
+            if (qa < 1 || scanMinAngle(q) < 50) return -1;
+            const inside = cv.Mat.zeros(sh, sw, cv.CV_8UC1), ring = new cv.Mat(), grown = new cv.Mat();
+            const pts = cv.matFromArray(4, 1, cv.CV_32SC2, q.flatMap(p => [Math.round(p.x), Math.round(p.y)]));
+            const vec = new cv.MatVector(); vec.push_back(pts);
+            cv.fillPoly(inside, vec, new cv.Scalar(255));
+            const r = Math.max(6, Math.round(Math.sqrt(qa) * 0.08));
+            const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(2 * r + 1, 2 * r + 1));
+            cv.dilate(inside, grown, k);
+            cv.subtract(grown, inside, ring);
+            const mi = cv.mean(hsv, inside), mo = cv.mean(hsv, ring);
+            const ringPixels = cv.countNonZero(ring);
+            [inside, ring, grown, pts, vec, k].forEach(m => m.delete());
+            const paper    = (mi[2] / 255) * (1 - mi[1] / 255);           // bright and colorless
+            const contrast = ringPixels > 50 ? (mi[2] - mo[2]) / 255 + (mo[1] - mi[1]) / 510 : 0.15;
+            const fill     = Math.min(1, f.area / qa);                     // the shape really fills its 4 corners
+            const sizeFit  = frac > 0.92 ? -0.5 : (frac < 0.06 ? -0.2 : 0);
+            // A long side lying along the photo's edge means background, not a receipt
+            const m = Math.max(sw, sh) * 0.015;
+            let onBorder = 0;
+            for (let i = 0; i < 4; i++) {
+                const p = q[i], n = q[(i + 1) % 4], len = Math.hypot(p.x - n.x, p.y - n.y);
+                const alongX = (p.x < m && n.x < m) || (p.x > sw - m && n.x > sw - m);
+                const alongY = (p.y < m && n.y < m) || (p.y > sh - m && n.y > sh - m);
+                if ((alongX && len > 0.7 * sh) || (alongY && len > 0.7 * sw)) onBorder++;
+            }
+            return paper + 1.5 * contrast + 0.4 * fill + sizeFit - 0.8 * onBorder;
+        }
+
         function scanFindCorners(src) {
-            const scale = Math.min(1, 800 / Math.max(src.cols, src.rows));
-            const small = new cv.Mat(), gray = new cv.Mat(), edges = new cv.Mat(), th = new cv.Mat();
+            const scale = Math.min(1, 640 / Math.max(src.cols, src.rows));
+            const small = new cv.Mat(), rgb = new cv.Mat(), hsv = new cv.Mat(), gray = new cv.Mat(), edges = new cv.Mat(), th = new cv.Mat();
+            const chans = new cv.MatVector();
             cv.resize(src, small, new cv.Size(Math.round(src.cols * scale), Math.round(src.rows * scale)), 0, 0, cv.INTER_AREA);
+            cv.cvtColor(small, rgb, cv.COLOR_RGBA2RGB);
+            cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
             cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
             cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
-            const imgArea = small.cols * small.rows;
-            const sw = small.cols, sh = small.rows;
+            const sw = small.cols, sh = small.rows, imgArea = sw * sh;
             const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5));
             const found = [];
+            let best = null, bestScore = -Infinity;
             try {
-                // 1. Edges of the paper
-                cv.Canny(gray, edges, 40, 120);
-                cv.dilate(edges, edges, kernel);
-                scanCollectQuads(edges, found, imgArea);
-                // 2. The bright paper against a darker background
+                // 1. Edges of the paper, at two sensitivities
+                for (const [lo, hi] of [[30, 90], [60, 180]]) {
+                    cv.Canny(gray, edges, lo, hi);
+                    cv.dilate(edges, edges, kernel);
+                    scanCollectQuads(edges, found, imgArea);
+                }
+                // 2. Bright areas against darker surroundings
                 cv.threshold(gray, th, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+                cv.morphologyEx(th, th, cv.MORPH_OPEN, kernel);
+                scanCollectQuads(th, found, imgArea);
+                // 3. White, colorless paper (low color, high brightness)
+                cv.split(hsv, chans);
+                const S = chans.get(1), V = chans.get(2), lowSat = new cv.Mat(), bright = new cv.Mat();
+                cv.threshold(S, lowSat, 45, 255, cv.THRESH_BINARY_INV);
+                const vOtsu = cv.threshold(V, bright, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+                if (vOtsu < 120) cv.threshold(V, bright, 120, 255, cv.THRESH_BINARY);
+                cv.bitwise_and(lowSat, bright, th);
                 cv.morphologyEx(th, th, cv.MORPH_CLOSE, kernel);
                 cv.morphologyEx(th, th, cv.MORPH_OPEN, kernel);
                 scanCollectQuads(th, found, imgArea);
+                [S, V, lowSat, bright].forEach(m => m.delete());
+
+                for (const f of found) {
+                    const s = scanScoreQuad(f, hsv, sw, sh);
+                    if (s > bestScore) { bestScore = s; best = f; }
+                }
             } finally {
-                small.delete(); gray.delete(); edges.delete(); th.delete(); kernel.delete();
+                [small, rgb, hsv, gray, edges, th, kernel, chans].forEach(m => m.delete());
             }
-            if (!found.length) return null;
-            // A shape that runs into the photo's edge is usually background, not the receipt
-            const m = Math.max(sw, sh) * 0.015;
-            const touchesEdge = q => q.some(p => p.x < m || p.y < m || p.x > sw - m || p.y > sh - m);
-            const inside = found.filter(f => !touchesEdge(f.quad));
-            const pool = inside.length ? inside : found;
-            pool.sort((a, b) => scanQuadArea(b.quad) - scanQuadArea(a.quad));
-            return pool[0].quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
+            // Not sure it's the receipt: the caller starts from a plain box instead
+            if (!best || bestScore < 0.9) return null;
+            return best.quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
         }
 
         function scanWarpClean(src, corners) {
@@ -2602,7 +2660,8 @@
         }
 
         function setDefaultCorners(canvas) {
-            const margin = 40; // Larger margin for mobile visibility
+            // Plain starting box, a little inside the photo (most photos frame the receipt)
+            const margin = Math.max(40, Math.round(Math.min(canvas.width, canvas.height) * 0.08));
             corners = [
                 { x: margin, y: margin }, // top-left
                 { x: canvas.width - margin, y: margin }, // top-right
