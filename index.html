@@ -726,6 +726,8 @@
         .payment-action-btn:active { background: var(--surface-2); transform: scale(0.95); }
 
         /* ── Custom Dialog ────────────────────────────── */
+        .amount-from-scan { background: #fff7e0 !important; border-color: var(--amber) !important; }
+        .scan-amount-note { font-size: 11px; color: var(--ash); margin-top: 4px; line-height: 1.4; }
         .pdf-viewer { display: none; position: fixed; z-index: 19000; inset: 0; background: rgba(20,20,20,0.96); flex-direction: column; }
         .pdf-viewer.show { display: flex; }
         .pdf-viewer-bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); background: #111; }
@@ -1134,10 +1136,10 @@
             <div id="statusMessage" style="display:none; margin-top: 10px; padding: 10px; background: #fef3c7; border: 1px solid #fde68a; border-radius: 6px; color: #92400e; text-align: center; font-weight: 600; font-size: 13px;"></div>
 
             <div id="perspectiveControls" style="display:none; margin-top: 15px; padding: 16px; background: var(--blue-pale); border: 1px solid #bfdbfe; border-radius: 10px; text-align: center;">
-                <p style="margin: 0 0 15px 0; color: var(--blue); font-weight: 600; font-size: 13px;">📍 Drag the 4 corners to the corners of your receipt, then click Apply & Save</p>
+                <p style="margin: 0 0 15px 0; color: var(--blue); font-weight: 600; font-size: 13px;">📍 Drag any corner that isn't on the receipt's corner, then tap Apply</p>
                 <div style="display: flex; flex-direction: column; align-items: center; gap: 10px;">
                     <button class="btn btn-success" style="width: 200px;" onclick="applyPerspectiveCorrection()">✓ Apply & Save</button>
-                    <button class="btn btn-secondary" style="width: 200px;" onclick="cancelPerspectiveMode()">Cancel</button>
+                    <button class="btn btn-secondary" style="width: 200px;" id="scanCancelBtn" onclick="scanCancelOrKeep()">Cancel</button>
                 </div>
             </div>
 
@@ -1904,6 +1906,9 @@
                         // Push immediately so Gist has the photo before next page load
                         clearTimeout(gistSyncTimer);
                         gistSyncTimer = setTimeout(pushToGist, 1500);
+
+                        // Straight to the corner screen to scan it
+                        openScanForReceipt(expenseId);
                     });
                 };
                 reader.readAsDataURL(file);
@@ -1972,6 +1977,7 @@
                 cancelPerspectiveMode();
             }
             currentCropExpenseId = null;
+            scanAutoMode = false;
         }
 
         function rotateCropImage(degrees) {
@@ -2023,6 +2029,333 @@
 
         function zoomOut() {
             // No longer needed - removed
+        }
+
+        // ── Receipt scanner (OpenCV) ───────────────────────────────────────────────
+        // scanFindCorners(src)        → 4 corners [{x,y}] in src pixels (TL, TR, BR, BL) or null
+        // scanWarpClean(src, corners) → black-and-white, straightened receipt (cv.Mat, 1 channel)
+        // src is an RGBA cv.Mat. Callers delete the Mats they get back.
+
+        function scanOrderQuad(pts) {
+            // top-left has the smallest x+y, bottom-right the largest;
+            // top-right has the smallest y-x, bottom-left the largest
+            const bySum  = pts.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y));
+            const byDiff = pts.slice().sort((a, b) => (a.y - a.x) - (b.y - b.x));
+            return [bySum[0], byDiff[0], bySum[3], byDiff[3]];
+        }
+
+        function scanQuadArea(q) {
+            let a = 0;
+            for (let i = 0; i < 4; i++) { const p = q[i], n = q[(i + 1) % 4]; a += p.x * n.y - n.x * p.y; }
+            return Math.abs(a) / 2;
+        }
+
+        function scanRotatedRectPoints(rr) {
+            const a = rr.angle * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+            const w = rr.size.width / 2, h = rr.size.height / 2, cx = rr.center.x, cy = rr.center.y;
+            return [[-w, -h], [w, -h], [w, h], [-w, h]].map(([dx, dy]) => ({ x: cx + dx * c - dy * s, y: cy + dx * s + dy * c }));
+        }
+
+        function scanCollectQuads(bin, out, imgArea) {
+            const contours = new cv.MatVector(), hier = new cv.Mat();
+            cv.findContours(bin, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+            for (let i = 0; i < contours.size(); i++) {
+                const c = contours.get(i);
+                const area = cv.contourArea(c);
+                if (area < imgArea * 0.12 || area > imgArea * 0.97) { c.delete(); continue; }
+                const hull = new cv.Mat();
+                cv.convexHull(c, hull, false, true);
+                const peri = cv.arcLength(hull, true);
+                let quad = null;
+                for (const eps of [0.02, 0.03, 0.04, 0.05, 0.07]) {
+                    const approx = new cv.Mat();
+                    cv.approxPolyDP(hull, approx, eps * peri, true);
+                    if (approx.rows === 4) {
+                        quad = [];
+                        for (let j = 0; j < 4; j++) quad.push({ x: approx.data32S[j * 2], y: approx.data32S[j * 2 + 1] });
+                    }
+                    approx.delete();
+                    if (quad) break;
+                }
+                if (!quad) quad = scanRotatedRectPoints(cv.minAreaRect(hull));  // not a clean 4-sided shape: best-fit box
+                out.push({ quad: scanOrderQuad(quad), area });
+                hull.delete(); c.delete();
+            }
+            contours.delete(); hier.delete();
+        }
+
+        function scanFindCorners(src) {
+            const scale = Math.min(1, 800 / Math.max(src.cols, src.rows));
+            const small = new cv.Mat(), gray = new cv.Mat(), edges = new cv.Mat(), th = new cv.Mat();
+            cv.resize(src, small, new cv.Size(Math.round(src.cols * scale), Math.round(src.rows * scale)), 0, 0, cv.INTER_AREA);
+            cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+            cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+            const imgArea = small.cols * small.rows;
+            const sw = small.cols, sh = small.rows;
+            const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(5, 5));
+            const found = [];
+            try {
+                // 1. Edges of the paper
+                cv.Canny(gray, edges, 40, 120);
+                cv.dilate(edges, edges, kernel);
+                scanCollectQuads(edges, found, imgArea);
+                // 2. The bright paper against a darker background
+                cv.threshold(gray, th, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+                cv.morphologyEx(th, th, cv.MORPH_CLOSE, kernel);
+                cv.morphologyEx(th, th, cv.MORPH_OPEN, kernel);
+                scanCollectQuads(th, found, imgArea);
+            } finally {
+                small.delete(); gray.delete(); edges.delete(); th.delete(); kernel.delete();
+            }
+            if (!found.length) return null;
+            // A shape that runs into the photo's edge is usually background, not the receipt
+            const m = Math.max(sw, sh) * 0.015;
+            const touchesEdge = q => q.some(p => p.x < m || p.y < m || p.x > sw - m || p.y > sh - m);
+            const inside = found.filter(f => !touchesEdge(f.quad));
+            const pool = inside.length ? inside : found;
+            pool.sort((a, b) => scanQuadArea(b.quad) - scanQuadArea(a.quad));
+            return pool[0].quad.map(p => ({ x: p.x / scale, y: p.y / scale }));
+        }
+
+        function scanWarpClean(src, corners) {
+            const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+            const wSrc = Math.max(d(corners[0], corners[1]), d(corners[3], corners[2]));
+            const hSrc = Math.max(d(corners[0], corners[3]), d(corners[1], corners[2]));
+            // Sharp enough to read, small enough to store: about 800 px wide, at most 2600 px tall
+            let W = Math.round(Math.min(800, Math.max(500, wSrc)));
+            let H = Math.round(W * hSrc / wSrc);
+            if (H > 2600) { W = Math.round(W * 2600 / H); H = 2600; }
+
+            const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
+            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+            const M = cv.getPerspectiveTransform(srcTri, dstTri);
+            const warped = new cv.Mat(), gray = new cv.Mat(), bg = new cv.Mat(), norm = new cv.Mat(), bin = new cv.Mat();
+            try {
+                cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+                cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+                // Even out shadows: estimate the paper brightness without the text, then divide it out
+                const k = Math.max(9, Math.round(W / 50)) | 1;
+                const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k));
+                cv.dilate(gray, bg, kernel);
+                kernel.delete();
+                cv.medianBlur(bg, bg, 21);
+                cv.divide(gray, bg, norm, 255);
+                // Clean black text on white
+                const block = Math.max(15, Math.round(W / 30)) | 1;
+                cv.adaptiveThreshold(norm, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
+                cv.medianBlur(bin, bin, 3);
+                // White out a thin frame so leftover background at the edges doesn't show as black lines
+                cv.rectangle(bin, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), Math.max(4, Math.round(W / 120)));
+            } finally {
+                srcTri.delete(); dstTri.delete(); M.delete(); warped.delete(); gray.delete(); bg.delete(); norm.delete();
+            }
+            return bin;
+        }
+
+        // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
+        function scanReadParts(text) {
+            const money = /(?:\$\s*)?(\d{1,5}(?:,\d{3})*[.,]\s?\d{2})(?!\d)/g;
+            const toNum = s => parseFloat(s.replace(/\s/g, '').replace(/,(\d{3})/g, '$1').replace(',', '.'));
+            const amountsIn = l => { const out = []; let m; money.lastIndex = 0; while ((m = money.exec(l))) out.push(toNum(m[1])); return out.filter(n => n > 0 && n < 100000); };
+            const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
+            const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid)/i;
+            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t)/i;
+            const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b/i;
+            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b)/i;
+            const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due)/i;
+            const parts = { total: null, totalScore: -1, subtotal: null, tax: null, amounts: [] };
+            lines.forEach((l, i) => {
+                let nums = amountsIn(l);
+                parts.amounts.push(...nums);
+                const words = TOTAL.test(l) || SUB.test(l) || TAX.test(l);
+                if (!nums.length && words && lines[i + 1]) nums = amountsIn(lines[i + 1]);  // amount on the next line
+                if (!nums.length) return;
+                const val = nums[nums.length - 1];
+                if (SUB.test(l)) { parts.subtotal = val; return; }
+                if (TAX.test(l) && !TOTAL.test(l)) { parts.tax = (parts.tax || 0) + val; return; }
+                if (TOTAL.test(l) && !NOT.test(l)) {
+                    const score = (STRONG.test(l) ? 2 : 1) + i / 1000;   // later lines win ties
+                    if (score > parts.totalScore) { parts.totalScore = score; parts.total = val; }
+                }
+            });
+            return parts;
+        }
+
+        // Picks the receipt total from one or more OCR readings of the same receipt. Returns a number or null.
+        function scanPickTotal(texts) {
+            if (!Array.isArray(texts)) texts = [texts];
+            const P = texts.map(scanReadParts);
+            const eq = (a, b) => a !== null && b !== null && Math.abs(a - b) < 0.005;
+            const totals = P.map(p => p.total).filter(v => v !== null);
+            const sums = P.filter(p => p.subtotal !== null && p.tax !== null).map(p => Math.round((p.subtotal + p.tax) * 100) / 100);
+            // 1. A total that matches subtotal + tax
+            for (const t of totals) if (sums.some(s => eq(s, t))) return t;
+            // 2. Readings that agree
+            for (const t of totals) if (totals.filter(u => eq(u, t)).length > 1) return t;
+            // 3. Subtotal + tax printed somewhere else on the receipt (for example the card line)
+            for (const s of sums) if (P.some(p => p.amounts.some(a => eq(a, s)))) return s;
+            // 4. The total line of the first reading
+            if (totals.length) return totals[0];
+            // 5. No total line: the largest amount
+            const all = P.flatMap(p => p.amounts);
+            return all.length ? Math.max(...all) : null;
+        }
+
+        // ── Receipt scanning flow ──────────────────────────────────────────────────
+        // After a photo: the corner screen opens with the corners found, the user drags any
+        // that are off, Apply makes a clean black-and-white scan, then the amount is read.
+        let scanAutoMode = false;   // corner screen opened right after taking a photo
+
+        const SCAN_OCR = {
+            script:   'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js',
+            worker:   'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js',
+            core:     'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
+            lang:     'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int'
+        };
+
+        function scanWhenReady(fn) {
+            // The scanner library loads in the background when the app opens; wait a little for it
+            const start = Date.now();
+            (function check() {
+                if ((openCvReady && window.cv && cv.Mat) || Date.now() - start > 8000) fn();
+                else setTimeout(check, 300);
+            })();
+        }
+
+        function openScanForReceipt(expenseId) {
+            currentCropExpenseId = expenseId;
+            scanAutoMode = true;
+            const cropImage = document.getElementById('cropImage');
+            document.getElementById('cropModal').classList.add('show');
+            showStatus('⏳ Finding the receipt…', 'info');
+            const go = () => scanWhenReady(() => setTimeout(togglePerspectiveMode, 50));
+            cropImage.onload = function() { cropImage.onload = null; go(); };
+            cropImage.src = receiptImages[expenseId];
+            if (cropImage.complete && cropImage.naturalWidth) { cropImage.onload = null; go(); }
+        }
+
+        // Replaces the default corners with the receipt's corners when they can be found
+        function scanAutoCorners(img, canvas) {
+            if (!openCvReady || !window.cv || !cv.Mat) return false;
+            let src = null;
+            try {
+                const t = document.createElement('canvas');
+                t.width = img.naturalWidth; t.height = img.naturalHeight;
+                t.getContext('2d').drawImage(img, 0, 0);
+                src = cv.imread(t);
+                const found = scanFindCorners(src);
+                if (!found) return false;
+                const sx = canvas.width / img.naturalWidth, sy = canvas.height / img.naturalHeight;
+                corners = found.map(p => ({
+                    x: Math.max(0, Math.min(canvas.width,  p.x * sx)),
+                    y: Math.max(0, Math.min(canvas.height, p.y * sy))
+                }));
+                return true;
+            } catch (e) {
+                console.warn('Corner finding failed:', e);
+                return false;
+            } finally { if (src) src.delete(); }
+        }
+
+        // "Keep Original" right after a photo, "Cancel" when opened from the photo editor
+        function scanCancelOrKeep() {
+            if (scanAutoMode) {
+                const id = currentCropExpenseId;
+                closeCropModal();
+                if (id && receiptImages[id]) scanReadAmount(id, receiptImages[id]);
+            } else {
+                cancelPerspectiveMode();
+            }
+        }
+
+        // ── Reading the amount (Tesseract text reader, loaded the first time it's needed) ──
+        let scanOcrWorkerPromise = null;
+
+        function scanGetWorker() {
+            if (!scanOcrWorkerPromise) {
+                scanOcrWorkerPromise = new Promise((resolve, reject) => {
+                    if (window.Tesseract) return resolve();
+                    const s = document.createElement('script');
+                    s.src = SCAN_OCR.script;
+                    s.onload = resolve;
+                    s.onerror = () => reject(new Error('the text reader could not be downloaded'));
+                    document.head.appendChild(s);
+                }).then(() => Tesseract.createWorker('eng', 1, {
+                    workerPath: SCAN_OCR.worker, corePath: SCAN_OCR.core, langPath: SCAN_OCR.lang
+                })).catch(e => { scanOcrWorkerPromise = null; throw e; });
+            }
+            return scanOcrWorkerPromise;
+        }
+
+        function scanLoadImage(dataUrl) {
+            return new Promise((resolve, reject) => {
+                const img = new Image();
+                img.onload = () => resolve(img);
+                img.onerror = () => reject(new Error('picture could not be opened'));
+                img.src = dataUrl;
+            });
+        }
+
+        function scanScaledCanvas(img, f) {
+            const c = document.createElement('canvas');
+            c.width = Math.max(1, Math.round(img.naturalWidth * f));
+            c.height = Math.max(1, Math.round(img.naturalHeight * f));
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            return c;
+        }
+
+        function scanAmountNote(entry, text) {
+            let note = entry.querySelector('.scan-amount-note');
+            const input = entry.querySelector('.expense-amount');
+            if (!note && input) {
+                note = document.createElement('div');
+                note.className = 'scan-amount-note';
+                input.parentElement.appendChild(note);
+            }
+            if (note) { note.textContent = text || ''; note.style.display = text ? '' : 'none'; }
+        }
+
+        async function scanReadAmount(expenseId, dataUrl) {
+            const entry = document.getElementById(`expense-${expenseId}`);
+            if (!entry) return;
+            const input = entry.querySelector('.expense-amount');
+            if (!input) return;
+            scanAmountNote(entry, '⏳ Reading the amount from the receipt…');
+            try {
+                const worker = await scanGetWorker();
+                const img = await scanLoadImage(dataUrl);
+                // Two readings at different sizes; they are cross-checked to pick the total
+                const texts = [];
+                for (const f of [1, 0.66]) {
+                    const { data } = await worker.recognize(scanScaledCanvas(img, f));
+                    texts.push(data.text || '');
+                }
+                const total = scanPickTotal(texts);
+                if (total === null) { scanAmountNote(entry, "Couldn't read the amount. Please type it."); return; }
+                const v = total.toFixed(2);
+                const current = parseFloat(input.value) || 0;
+                const fill = () => {
+                    input.value = v;
+                    input.classList.add('amount-from-scan');
+                    input.addEventListener('input', () => {
+                        input.classList.remove('amount-from-scan');
+                        scanAmountNote(entry, '');
+                    }, { once: true });
+                    calculateTotal();
+                    saveData();
+                    scanAmountNote(entry, `Read $${v} from the receipt. Please check it.`);
+                };
+                if (!current) fill();
+                else if (Math.abs(current - total) < 0.005) scanAmountNote(entry, 'Amount matches the receipt.');
+                else showConfirm('Use Receipt Amount?',
+                    `The receipt shows $${v}.\n\nReplace the $${current.toFixed(2)} you typed?`,
+                    fill, () => scanAmountNote(entry, `Receipt shows $${v}. Kept your amount.`));
+            } catch (e) {
+                console.warn('Amount reading failed:', e);
+                scanAmountNote(entry, `Couldn't read the amount (${e.message || 'error'}). Please type it.`);
+            }
         }
 
         function togglePerspectiveMode() {
@@ -2083,9 +2416,11 @@
                 canvas.style.top = '0';
                 canvas.style.left = '0';
                 canvas.style.zIndex = '10';
+                canvas.style.touchAction = 'none';
                 
-                // Set default corners (at image boundaries with margin)
+                // Set default corners, then look for the receipt's own corners
                 setDefaultCorners(canvas);
+                const autoFound = scanAutoCorners(cropImage, canvas);
                 
                 if (!corners || corners.length !== 4) {
                     showStatus('❌ Failed to create corners', 'error');
@@ -2095,13 +2430,14 @@
                 // Draw the corners
                 try {
                     drawCorners(ctx, canvas);
-                    showStatus('✓ Drag corners to document edges', 'success');
+                    showStatus(autoFound ? '✓ Corners found. Drag any that are off.' : 'Drag the corners to the receipt edges', 'success');
                 } catch (e) {
                     showStatus('❌ Drawing failed: ' + e.message, 'error');
                     return false;
                 }
                 
                 // Show perspective controls, hide normal controls
+                document.getElementById('scanCancelBtn').textContent = scanAutoMode ? 'Keep Original' : 'Cancel';
                 document.getElementById('perspectiveControls').style.display = 'block';
                 document.getElementById('cropControls').style.display = 'none';
                 document.getElementById('cropActions').style.display = 'none';
@@ -2361,19 +2697,19 @@
                 // Large outer glow
                 ctx.fillStyle = 'rgba(0, 255, 0, 0.4)';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 30, 0, 2 * Math.PI);
+                ctx.arc(corner.x, corner.y, 36, 0, 2 * Math.PI);
                 ctx.fill();
                 
                 // Main bright green circle
                 ctx.fillStyle = '#00ff00';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 20, 0, 2 * Math.PI);
+                ctx.arc(corner.x, corner.y, 24, 0, 2 * Math.PI);
                 ctx.fill();
                 
                 // White inner circle
                 ctx.fillStyle = '#ffffff';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 15, 0, 2 * Math.PI);
+                ctx.arc(corner.x, corner.y, 18, 0, 2 * Math.PI);
                 ctx.fill();
                 
                 // Black number
@@ -2395,7 +2731,7 @@
             let minDist = Infinity;
             corners.forEach((corner, index) => {
                 const dist = Math.sqrt((x - corner.x) ** 2 + (y - corner.y) ** 2);
-                if (dist < 30 && dist < minDist) {
+                if (dist < 50 && dist < minDist) {
                     minDist = dist;
                     selectedCorner = index;
                 }
@@ -2414,7 +2750,7 @@
             let minDist = Infinity;
             corners.forEach((corner, index) => {
                 const dist = Math.sqrt((x - corner.x) ** 2 + (y - corner.y) ** 2);
-                if (dist < 40 && dist < minDist) {
+                if (dist < 60 && dist < minDist) {
                     minDist = dist;
                     selectedCorner = index;
                 }
@@ -2509,63 +2845,25 @@
                 tempCtx.drawImage(cropImage, 0, 0);
                 
                 let src = cv.imread(tempCanvas);
-                let dst = new cv.Mat();
-                
-                let srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
-                    srcCorners[0].x, srcCorners[0].y,
-                    srcCorners[1].x, srcCorners[1].y,
-                    srcCorners[2].x, srcCorners[2].y,
-                    srcCorners[3].x, srcCorners[3].y
-                ]);
-                
-                let dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
-                    0, 0,
-                    width, 0,
-                    width, height,
-                    0, height
-                ]);
-                
-                let M = cv.getPerspectiveTransform(srcTri, dstTri);
-                cv.warpPerspective(src, dst, M, new cv.Size(width, height));
-                
-                // SCAN ENHANCEMENT - Make it look like a clean scan
-                // Convert to grayscale
-                let gray = new cv.Mat();
-                cv.cvtColor(dst, gray, cv.COLOR_RGBA2GRAY);
-                
-                // Apply adaptive thresholding to get clean black text on white background
-                let binary = new cv.Mat();
-                cv.adaptiveThreshold(gray, binary, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 15, 10);
-                
-                // Optional: slight gaussian blur to reduce noise
-                let blurred = new cv.Mat();
-                cv.GaussianBlur(binary, blurred, new cv.Size(3, 3), 0);
-                
-                // Convert back to image — compress before storing
-                const outputCanvas = document.createElement('canvas');
-                cv.imshow(outputCanvas, blurred);
-                const correctedRaw = outputCanvas.toDataURL('image/jpeg', 0.92);
-                
-                compressImage(correctedRaw, 600, 0.5, function(correctedImage) {
-                    receiptImages[currentCropExpenseId] = correctedImage;
-                    
-                    const escapedImage = correctedImage.replace(/'/g, "\\'");
-                    const preview = document.getElementById(`preview-${currentCropExpenseId}`);
-                    preview.innerHTML = `<img src="${correctedImage}" alt="Receipt" onclick="showReceiptModal('${escapedImage}', event)">`;
-                    
-                    saveData();
-                });
-                
-                // Clean up
+                const expId = currentCropExpenseId;
+                const bin = scanWarpClean(src, scanOrderQuad(srcCorners));
                 src.delete();
-                dst.delete();
-                gray.delete();
-                binary.delete();
-                blurred.delete();
-                srcTri.delete();
-                dstTri.delete();
-                M.delete();
-                
+                const outputCanvas = document.createElement('canvas');
+                cv.imshow(outputCanvas, bin);
+                bin.delete();
+                // Black and white keeps far smaller as PNG than as JPEG, and stays sharp
+                const correctedImage = outputCanvas.toDataURL('image/png');
+                receiptImages[expId] = correctedImage;
+                const preview = document.getElementById(`preview-${expId}`);
+                if (preview) {
+                    preview.innerHTML = `<img src="${correctedImage}" alt="Receipt" style="cursor: pointer;">`;
+                    preview.querySelector('img').addEventListener('click', e => showReceiptModal(correctedImage, e));
+                }
+                saveData();
+                clearTimeout(gistSyncTimer);
+                gistSyncTimer = setTimeout(pushToGist, 1500);
+                scanReadAmount(expId, correctedImage);
+
                 // Show success and close
                 showStatus('✓ Receipt scanned and saved!', 'success');
                 
@@ -4362,7 +4660,8 @@
                                 }
                                 
                                 // Add image with proper dimensions
-                                doc.addImage(receiptImages[expenseId], 'JPEG', xPos, yPos + 3, imgWidth, imgHeight);
+                                const imgFormat = String(receiptImages[expenseId]).startsWith('data:image/png') ? 'PNG' : 'JPEG';
+                                doc.addImage(receiptImages[expenseId], imgFormat, xPos, yPos + 3, imgWidth, imgHeight, undefined, 'FAST');
                                 
                                 // Track max height for row spacing
                                 maxHeightInRow = Math.max(maxHeightInRow, imgHeight);
