@@ -2233,6 +2233,110 @@
             return new cv.Rect(x0, y0, x1 - x0, y1 - y0);
         }
 
+        // Finds the printed lines: for each, its middle height, slope (dy/dx) and left/right ends
+        function scanTextLines(bin) {
+            const W = bin.cols, H = bin.rows;
+            const inv = new cv.Mat(), merged = new cv.Mat();
+            cv.bitwise_not(bin, inv);
+            const kw = Math.max(9, Math.round(W / 28));
+            const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kw, 3));
+            cv.dilate(inv, merged, k);
+            k.delete();
+            const contours = new cv.MatVector(), hier = new cv.Mat();
+            cv.findContours(merged, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+            const lines = [];
+            const fit = new cv.Mat();
+            for (let i = 0; i < contours.size(); i++) {
+                const c = contours.get(i);
+                const r = cv.boundingRect(c);
+                if (r.width > W * 0.2 && r.height < H * 0.08 && r.width > 4 * r.height) {
+                    cv.fitLine(c, fit, cv.DIST_HUBER, 0, 0.01, 0.01);
+                    const vx = fit.data32F[0], vy = fit.data32F[1], x0 = fit.data32F[2], y0 = fit.data32F[3];
+                    const s = vy / vx;
+                    if (Math.abs(s) < 0.2) {
+                        const cx = r.x + r.width / 2;
+                        lines.push({ y: y0 + s * (cx - x0), s, left: r.x, right: r.x + r.width, cx, w: r.width, h: r.height });
+                    }
+                }
+                c.delete();
+            }
+            [inv, merged, contours, hier, fit].forEach(m => m.delete());
+            // Two text rows stuck together are not a line: drop shapes much taller than a normal line
+            let out = lines;
+            if (lines.length >= 3) {
+                const hs = lines.map(l => l.h).sort((a, b) => a - b), mh = hs[Math.floor(hs.length / 2)];
+                out = lines.filter(l => l.h <= mh * 3);
+            }
+            out.sort((a, b) => a.y - b.y);
+            return out;
+        }
+
+        // Straight-line fit x = a + b*y through points, dropping the worst points twice
+        function scanFitXofY(pts) {
+            let use = pts.slice(), a = 0, b = 0;
+            for (let pass = 0; pass < 3 && use.length >= 3; pass++) {
+                const n = use.length, my = use.reduce((s, p) => s + p.y, 0) / n, mx = use.reduce((s, p) => s + p.x, 0) / n;
+                let num = 0, den = 0;
+                use.forEach(p => { num += (p.y - my) * (p.x - mx); den += (p.y - my) ** 2; });
+                b = den ? num / den : 0; a = mx - b * my;
+                const res = use.map(p => Math.abs(p.x - (a + b * p.y)));
+                const lim = Math.max(4, [...res].sort((x, y) => x - y)[Math.floor(res.length * 0.7)] * 1.5);
+                use = use.filter((p, i) => res[i] <= lim);
+            }
+            return { a, b, n: use.length };
+        }
+
+        // Bends the scan so each printed line is level (the slope can change from top to bottom, as with
+        // a curled or creased receipt) and the left text edge runs straight down.
+        // Returns {mapX, mapY} for cv.remap, or null when there aren't enough lines to go by.
+        function scanDewarpMaps(lines, W, H) {
+            if (lines.length < 4) return null;
+            // Slope at every height: follow the lines, smoothed with their neighbours
+            const pts = lines.map((l, i) => {
+                const nb = lines.slice(Math.max(0, i - 1), i + 2).map(m => m.s).sort((a, b) => a - b);
+                return { y: l.y, s: nb[Math.floor(nb.length / 2)] };
+            });
+            const slopeAt = y => {
+                if (y <= pts[0].y) return pts[0].s;
+                if (y >= pts[pts.length - 1].y) return pts[pts.length - 1].s;
+                let i = 1; while (pts[i].y < y) i++;
+                const p = pts[i - 1], n = pts[i], t = (y - p.y) / (n.y - p.y);
+                return p.s + t * (n.s - p.s);
+            };
+            // Left text edge: lines that start near the leftmost start
+            const minLeft = Math.min(...lines.map(l => l.left));
+            const leftPts = lines.filter(l => l.left < minLeft + W * 0.06).map(l => ({ y: l.y, x: l.left }));
+            const edge = leftPts.length >= 4 ? scanFitXofY(leftPts) : null;
+            const useEdge = edge && edge.n >= 4 && Math.abs(edge.b) < 0.15;
+            const cx = W / 2, cy = H / 2;
+            const mapX = new cv.Mat(H, W, cv.CV_32FC1), mapY = new cv.Mat(H, W, cv.CV_32FC1);
+            const MX = mapX.data32F, MY = mapY.data32F;
+            for (let y = 0; y < H; y++) {
+                const s = slopeAt(y);
+                const shift = useEdge ? edge.b * (y - cy) : 0;    // left edge leans: slide this row back
+                const row = y * W;
+                for (let x = 0; x < W; x++) {
+                    MX[row + x] = x + shift;
+                    MY[row + x] = y + s * (x - cx);
+                }
+            }
+            return { mapX, mapY };
+        }
+
+        // How level the lines are: average absolute slope in degrees, and left-edge lean in degrees
+        function scanMeasureLevel(bin) {
+            const lines = scanTextLines(bin);
+            if (!lines.length) return null;
+            const deg = v => Math.atan(v) * 180 / Math.PI;
+            const avg = lines.reduce((s, l) => s + Math.abs(deg(l.s)), 0) / lines.length;
+            const worst = Math.max(...lines.map(l => Math.abs(deg(l.s))));
+            const minLeft = Math.min(...lines.map(l => l.left));
+            const leftPts = lines.filter(l => l.left < minLeft + bin.cols * 0.06).map(l => ({ y: l.y, x: l.left }));
+            const edge = leftPts.length >= 3 ? scanFitXofY(leftPts) : { b: 0 };
+            const H = bin.rows, part = (a, b) => { const L = lines.filter(l => l.y >= a * H && l.y < b * H); return L.length ? +(L.reduce((s, l) => s + deg(l.s), 0) / L.length).toFixed(2) : null; };
+            return { lines: lines.length, avgDeg: +avg.toFixed(2), worstDeg: +worst.toFixed(2), topDeg: part(0, 1/3), midDeg: part(1/3, 2/3), bottomDeg: part(2/3, 1.01), leftLeanDeg: +deg(edge.b).toFixed(2) };
+        }
+
         function scanWarpClean(src, corners) {
             const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
             const wSrc = Math.max(d(corners[0], corners[1]), d(corners[3], corners[2]));
@@ -2249,24 +2353,43 @@
             try {
                 cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
                 cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
-                // Fine-tune with the printed lines: turn so the text rows come out level
-                const tilt = scanTextAngle(gray);
-                if (Math.abs(tilt) >= 0.3) {
-                    const R = cv.getRotationMatrix2D(new cv.Point(W / 2, H / 2), tilt, 1);
-                    const turned = new cv.Mat();
-                    cv.warpAffine(gray, turned, R, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-                    turned.copyTo(gray); turned.delete(); R.delete();
-                }
-                // Even out shadows: estimate the paper brightness without the text, then divide it out
                 const k = Math.max(9, Math.round(W / 50)) | 1;
                 const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k));
-                cv.dilate(gray, bg, kernel);
-                kernel.delete();
-                cv.medianBlur(bg, bg, 21);
-                cv.divide(gray, bg, norm, 255);
-                // Black-and-white copy, only used to find the text and the paper edges
                 const block = Math.max(15, Math.round(W / 30)) | 1;
-                cv.adaptiveThreshold(norm, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
+                const prepare = () => {
+                    // Even out shadows: estimate the paper brightness without the text, then divide it out
+                    cv.dilate(gray, bg, kernel);
+                    cv.medianBlur(bg, bg, 21);
+                    cv.divide(gray, bg, norm, 255);
+                    // Black-and-white copy, only used to find the text lines and the paper edges
+                    cv.adaptiveThreshold(norm, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
+                };
+                prepare();
+                // Go by the printed lines: bend the scan so every line is level and the left text edge
+                // runs straight down (twice, the second pass picks up what's left)
+                let bent = false;
+                for (let pass = 0; pass < 2; pass++) {
+                    const maps = scanDewarpMaps(scanTextLines(bin), W, H);
+                    if (!maps) break;
+                    const fixed = new cv.Mat();
+                    cv.remap(gray, fixed, maps.mapX, maps.mapY, cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+                    maps.mapX.delete(); maps.mapY.delete();
+                    fixed.copyTo(gray); fixed.delete();
+                    prepare();
+                    bent = true;
+                }
+                if (!bent) {
+                    // Too few lines to follow: just turn the whole scan so the text rows are level
+                    const tilt = scanTextAngle(gray);
+                    if (Math.abs(tilt) >= 0.3) {
+                        const R = cv.getRotationMatrix2D(new cv.Point(W / 2, H / 2), tilt, 1);
+                        const turned = new cv.Mat();
+                        cv.warpAffine(gray, turned, R, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+                        turned.copyTo(gray); turned.delete(); R.delete();
+                        prepare();
+                    }
+                }
+                kernel.delete();
                 // The picture we keep: smooth grayscale, paper pure white, text solid dark, edges of letters soft
                 cv.medianBlur(norm, norm, 3);                        // removes single-pixel specks
                 const hi = 228, lo = 110;                           // lighter than hi -> white, darker than lo -> black
