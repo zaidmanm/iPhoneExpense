@@ -1051,18 +1051,20 @@
         <div class="adv-modal-box">
             <h2>⚙ Advanced</h2>
             <div class="adv-section">
-                <div class="adv-section-label">☁ GitHub Gist Sync</div>
+                <div class="adv-section-label">☁ Cloud Backup</div>
                 <div class="adv-btn-group">
-                    <button class="btn btn-primary" onclick="closeAdvanced(); openGistSetup()">⚙ Setup Sync — Token &amp; Gist ID</button>
-                    <button class="btn btn-secondary" onclick="closeAdvanced(); pullFromGist(false)">⬇ Load latest cloud data</button>
-                    <button class="btn btn-secondary" onclick="closeAdvanced(); pushToGist()">⬆ Save current data to cloud</button>
+                    <div id="advCloudStatus" style="font-size:13px;color:var(--ash);margin-bottom:4px;"></div>
+                    <button class="btn btn-secondary" id="advRestoreBtn" onclick="restoreFromCloud()">⬇ Restore from cloud…</button>
+                    <button class="btn btn-secondary" id="advCloudSetupBtn" onclick="closeAdvanced(); openGistSetup()">⚙ Cloud backup settings</button>
                 </div>
             </div>
             <div class="adv-section" id="advSaveHomeSection" style="display:none;">
                 <div class="adv-section-label">📂 Save Location</div>
                 <div class="adv-btn-group">
+                    <div id="advSaveHomeName" style="font-size:14px;font-weight:600;color:var(--void);margin-bottom:2px;"></div>
+                    <label for="advSaveHomeLabel" style="font-size:12px;color:var(--ash);">Folder name to show here (the phone doesn't tell the app):</label>
+                    <input type="text" id="advSaveHomeLabel" placeholder="e.g. Google Drive › Service Reports" oninput="setSaveHomeLabel(this.value)" style="width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font-size:14px;margin-bottom:6px;">
                     <button class="btn btn-primary" onclick="pickSaveHome()">📂 Change save location…</button>
-                    <div id="advSaveHomeName" style="font-size:12px;color:var(--ash);margin-top:4px;"></div>
                 </div>
             </div>
             <div class="adv-section" id="advFolderSection" style="display:none;">
@@ -1073,10 +1075,10 @@
                 </div>
             </div>
             <div class="adv-section">
-                <div class="adv-section-label">💾 Backup</div>
+                <div class="adv-section-label">💾 Backup File</div>
                 <div class="adv-btn-group">
-                    <button class="btn btn-success" onclick="closeAdvanced(); exportJsonBackup()">💾 Save complete backup file</button>
-                    <button class="btn btn-secondary" onclick="closeAdvanced(); document.getElementById('importJsonFile').click()">📥 Merge reports from backup file</button>
+                    <button class="btn btn-success" onclick="closeAdvanced(); exportJsonBackup()">💾 Save a backup file</button>
+                    <button class="btn btn-secondary" onclick="closeAdvanced(); document.getElementById('importJsonFile').click()">📥 Add reports from a backup file</button>
                     <input type="file" id="importJsonFile" accept=".json" style="display:none;" onchange="importJsonBackup(this)">
                 </div>
             </div>
@@ -3958,13 +3960,12 @@
 
         async function openAdvanced() {
             document.getElementById('advModal').classList.add('show');
+            showCloudStatus();
             // One save location for every save and open screen
             if ('showSaveFilePicker' in window) {
                 document.getElementById('advSaveHomeSection').style.display = '';
-                const home = await idbGet('saveHome');
-                document.getElementById('advSaveHomeName').textContent = home
-                    ? ('Saves and opens start in the folder of: ' + home.name)
-                    : 'Not set yet. Your next save sets it, or tap to choose now.';
+                document.getElementById('advSaveHomeLabel').value = localStorage.getItem('saveHomeLabel') || '';
+                await showSaveHomeName();
             }
             // Computer-only: folder the app reads reports from by name
             if ('showDirectoryPicker' in window && !/Android/i.test(navigator.userAgent)) {
@@ -3978,6 +3979,59 @@
             document.getElementById('advModal').classList.remove('show');
         }
 
+        // What the save location is called. The phone only tells the app a file's name, never
+        // the folder's, so the folder name is whatever Mike types; otherwise the file is named.
+        async function saveHomeText() {
+            const label = (localStorage.getItem('saveHomeLabel') || '').trim();
+            if (label) return label;
+            const home = await idbGet('saveHome');
+            return home ? ('the folder with ' + home.name) : '';
+        }
+
+        async function showSaveHomeName() {
+            const t = await saveHomeText();
+            document.getElementById('advSaveHomeName').textContent = t
+                ? ('📂 Saves go to: ' + t)
+                : 'Not set yet. Your next save sets it, or choose it now.';
+        }
+
+        function setSaveHomeLabel(v) {
+            localStorage.setItem('saveHomeLabel', v.trim());
+            showSaveHomeName();
+        }
+
+        function showCloudStatus() {
+            const cfg = getGistCfg();
+            const el = document.getElementById('advCloudStatus');
+            const restore = document.getElementById('advRestoreBtn');
+            if (!cfg.token || !cfg.gistId) {
+                el.textContent = 'Not set up. Your reports are only on this phone.';
+                restore.style.display = 'none';
+                document.getElementById('advCloudSetupBtn').textContent = '⚙ Set up cloud backup';
+                return;
+            }
+            restore.style.display = '';
+            document.getElementById('advCloudSetupBtn').textContent = '⚙ Cloud backup settings';
+            const last = parseInt(localStorage.getItem('gistLastSync') || '0');
+            el.textContent = 'Backs up by itself after every change. ' + (last ? ('Last backup: ' + scanWhen(last) + '.') : 'No backup yet.');
+        }
+
+        function scanWhen(ms) {
+            const d = new Date(ms), now = new Date();
+            const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+            return d.toDateString() === now.toDateString() ? ('today ' + time)
+                : (d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + time);
+        }
+
+        // Replaces this phone's data with the cloud copy (asks first)
+        function restoreFromCloud() {
+            const last = parseInt(localStorage.getItem('gistLastSync') || '0');
+            showConfirm('Restore From Cloud?',
+                'This replaces the reports and settings on this phone with the cloud copy' +
+                (last ? ' (last backed up ' + scanWhen(last) + ')' : '') + '.\n\nUse it on a new phone, or to undo changes on this one.',
+                async () => { closeAdvanced(); await pullFromGist(false); });
+        }
+
         async function pickSaveHome() {
             if (!('showOpenFilePicker' in window)) return;
             showDialog('Choose Save Location',
@@ -3986,8 +4040,10 @@
                     try {
                         const [h] = await window.showOpenFilePicker({ multiple: false });
                         await idbPut('saveHome', h);
-                        document.getElementById('advSaveHomeName').textContent = 'Saves and opens start in the folder of: ' + h.name;
-                        showDialog('Save Location Set ✓', `Saves and opens will start in the folder of ${h.name}.`);
+                        localStorage.setItem('saveHomeLabel', '');
+                        document.getElementById('advSaveHomeLabel').value = '';
+                        await showSaveHomeName();
+                        showDialog('Save Location Set ✓', `Saves now go to the folder with ${h.name}.\n\nType the folder's name in the box if you want it shown here.`);
                     } catch(e) {
                         if (e.name !== 'AbortError') showDialog('Error', e.message);
                     }
@@ -4008,9 +4064,17 @@
 
         // ── Export JSON backup ─────────────────────────────────────────────────────
 
-        function exportJsonBackup() {
+        async function exportJsonBackup() {
             const json = JSON.stringify(buildBackupObject(), null, 2);
             const fileName = 'ORICS_Backup_' + new Date().toISOString().split('T')[0] + '.json';
+            if ('showSaveFilePicker' in window) {
+                // Same save location as everything else, never Downloads
+                try {
+                    const fh = await pickAndSave(fileName, JSON_TYPES, json, true);
+                    if (fh) showDialog('Backup Saved ✓', 'Saved: ' + fh.name);
+                } catch(e) { showDialog('Not Saved', fileName + ' could not be saved.\n\n' + e.message); }
+                return;
+            }
             const blob = new Blob([json], { type: 'application/json' });
             const url  = URL.createObjectURL(blob);
             iosSafeDownload(url, fileName);
@@ -4519,7 +4583,7 @@
                 // No save location yet: this folder becomes it
                 await idbPut('saveHome', fh);
                 if (!quiet) showDialog('Save Location Set ✓',
-                    `Saves and opens will start in the folder of ${fh.name} every time.\n\nTo change it: Advanced → Change save location.`);
+                    `Saves go to the folder with ${fh.name} every time.\n\nTo change it or give it a name: Advanced → Save Location.`);
             }
             return fh;
         }
