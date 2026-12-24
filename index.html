@@ -96,7 +96,8 @@
     </script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
-    <script async src="https://docs.opencv.org/4.5.2/opencv.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
+    <!-- Scanner library (OpenCV.js), kept with the app itself so it loads fast and stays on the phone -->
+    <script async src="lib/opencv-4.5.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/litepicker/dist/css/litepicker.css"/>
     <script src="https://cdn.jsdelivr.net/npm/litepicker/dist/litepicker.js"></script>
@@ -1467,7 +1468,7 @@
             console.log('OpenCV.js is ready');
         }
 
-        // The scanner library failed to download: try again once a few seconds later
+        // The scanner library failed to download: try once more from OpenCV's own site
         let openCvRetried = false;
         function onOpenCvError() {
             if (openCvRetried) return;
@@ -1478,7 +1479,7 @@
                 s.src = 'https://docs.opencv.org/4.5.2/opencv.js';
                 s.onload = onOpenCvReady;
                 document.head.appendChild(s);
-            }, 3000);
+            }, 1000);
         }
 
         document.addEventListener('DOMContentLoaded', function() {
@@ -2753,14 +2754,19 @@
             const cropImage = document.getElementById('cropImage');
             document.getElementById('cropModal').classList.add('show');
             showStatus('⏳ Finding the receipt…', 'info');
+            cropImage.onload = null;
+            cropImage.src = receiptImages[expenseId];   // show the photo while the scanner gets ready
             scanWhenReady(async () => {
                 // A sideways photo is turned upright first
                 try { await scanAutoOrient(expenseId); } catch (e) { console.warn('Turning upright failed:', e); }
                 if (currentCropExpenseId !== expenseId) return;     // closed meanwhile
                 const go = () => setTimeout(togglePerspectiveMode, 50);
-                cropImage.onload = function() { cropImage.onload = null; go(); };
-                cropImage.src = receiptImages[expenseId];
+                if (cropImage.src !== receiptImages[expenseId]) {
+                    cropImage.onload = function() { cropImage.onload = null; go(); };
+                    cropImage.src = receiptImages[expenseId];   // turned upright
+                }
                 if (cropImage.complete && cropImage.naturalWidth) { cropImage.onload = null; go(); }
+                else if (!cropImage.onload) cropImage.onload = function() { cropImage.onload = null; go(); };
             });
         }
 
