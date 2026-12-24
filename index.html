@@ -740,6 +740,17 @@
         .pdf-viewer-bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; padding-top: max(10px, env(safe-area-inset-top)); background: #111; }
         .pdf-viewer-title { flex: 1; color: #fff; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .pdf-viewer-pages { flex: 1; overflow: auto; padding: 8px; -webkit-overflow-scrolling: touch; }
+        .pdf-viewer-note { display: none; padding: 8px 12px; background: #1d2b1f; color: #c8f0cf; font-size: 13px; font-weight: 600; text-align: center; }
+        .pdf-viewer-note.warn { background: #3a2f12; color: #fde68a; }
+        #pdfPrintPages { display: none; }
+        @media print {
+            @page { size: letter; margin: 0; }
+            body.print-pdf > *:not(#pdfPrintPages) { display: none !important; }
+            body.print-pdf { background: #fff !important; margin: 0 !important; padding: 0 !important; }
+            body.print-pdf #pdfPrintPages { display: block !important; }
+            #pdfPrintPages img { display: block; width: 8.5in; height: 10.98in; object-fit: contain; break-after: page; page-break-after: always; }
+            #pdfPrintPages img:last-child { break-after: auto; page-break-after: auto; }
+        }
         .custom-dialog-overlay { display: none; position: fixed; z-index: 20000; inset: 0; background: rgba(0,0,0,0.65); align-items: center; justify-content: center; padding: 20px; }
         .custom-dialog-overlay.show { display: flex; }
         .custom-dialog { background: var(--surface); border-radius: var(--r-xl); padding: 26px; max-width: 360px; width: 100%; box-shadow: var(--sh-lg); border-top: 3px solid var(--amber); }
@@ -1227,9 +1238,11 @@
     <div class="pdf-viewer" id="pdfViewer">
         <div class="pdf-viewer-bar">
             <div class="pdf-viewer-title" id="pdfViewerTitle"></div>
+            <button class="btn btn-success" id="pdfPrintBtn" onclick="printPdfViewer()">🖨 Print</button>
             <button class="btn btn-secondary" onclick="sharePdfViewer()">📤 Share</button>
-            <button class="btn btn-primary" onclick="closePdfViewer()">✕ Close</button>
+            <button class="btn btn-primary" onclick="closePdfViewer()">✕</button>
         </div>
+        <div class="pdf-viewer-note" id="pdfViewerNote"></div>
         <div class="pdf-viewer-pages" id="pdfViewerPages"></div>
     </div>
 
@@ -4122,8 +4135,10 @@
             }
 
             // Save PDF first via file picker, then silently overwrite JSON if already saved
-            savePDFFile(pdfDataUri, pdfFileName, trackIdx, function(saved) {
+            // Save the PDF (no questions when this report was saved before), then show it ready to print
+            savePDFFile(pdfDataUri, pdfFileName, trackIdx, function(saved, note, warn, pdfBlob) {
                 if (saved) saveReportFileSilent(reportFile, trackIdx);
+                showPdfViewer(pdfBlob, pdfFileName, note, warn);
             }, reportNumber);
         }
 
@@ -4406,7 +4421,7 @@
         }
 
         // Opens the save screen in the usual save folder. Returns the file handle, or null if cancelled.
-        async function pickAndSave(suggestedName, types, data) {
+        async function pickAndSave(suggestedName, types, data, quiet) {
             const opts = { suggestedName, types };
             const home = await getSavedHandle('saveHome');
             if (home) opts.startIn = home;
@@ -4425,7 +4440,7 @@
             if (!home) {
                 // No save location yet: this folder becomes it
                 await idbPut('saveHome', fh);
-                showDialog('Save Location Set ✓',
+                if (!quiet) showDialog('Save Location Set ✓',
                     `Saves and opens will start in the folder of ${fh.name} every time.\n\nTo change it: Advanced → Change save location.`);
             }
             return fh;
@@ -4462,13 +4477,13 @@
         const JSON_TYPES = [{ description: 'ORICS Report', accept: { 'application/json': ['.json'] } }];
 
         // ── Save PDF File ──────────────────────────────────────────────────────────
-        // onDone(saved) — saved is true only when the PDF was written
+        // Export PDF: as few questions as possible.
+        //   • Same report saved before → written over that same file, no question (never a second copy).
+        //   • First save of this report → the save screen, once.
+        // onDone(saved, note) — saved is true only when the PDF was written; note says what happened.
         async function savePDFFile(pdfDataUri, pdfFileName, trackingIndex, onDone, reportNumber) {
-            const base64  = pdfDataUri.split(',')[1];
-            const binary  = atob(base64);
-            const bytes   = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-            const pdfBlob = new Blob([bytes], { type: 'application/pdf' });
+            const pdfBlob = dataUriToBlob(pdfDataUri, 'application/pdf');
+            const done = (saved, note, warn) => { if (onDone) onDone(saved, note, warn, pdfBlob); };
 
             const markPdfSaved = () => {
                 if (submittedReports[trackingIndex]) {
@@ -4481,14 +4496,24 @@
 
             if ('showSaveFilePicker' in window) {
                 try {
-                    const res = await saveFileRigid(reportNumber ? 'pfh_' + reportNumber : null,
-                                                    pdfFileName, PDF_TYPES, pdfBlob);
-                    if (res === 'saved') markPdfSaved();
-                    if (onDone) onDone(res === 'saved');
+                    const key = reportNumber ? 'pfh_' + reportNumber : null;
+                    const remembered = key ? await getSavedHandle(key) : null;
+                    if (remembered && await ensurePerm(remembered, 'readwrite')) {
+                        try {
+                            await writeToHandle(remembered, pdfBlob);
+                            markPdfSaved();
+                            return done(true, `✓ Saved over ${remembered.name || pdfFileName} in your folder`);
+                        } catch(e) { console.warn('Remembered PDF could not be written, asking where:', e.message); }
+                    }
+                    const hadHome = !!(await getSavedHandle('saveHome'));
+                    const fh = await pickAndSave(pdfFileName, PDF_TYPES, pdfBlob, true);
+                    if (!fh) return done(false, 'Not saved to your folder. You can still print or share it.', true);
+                    if (key) await idbPut(key, fh);
+                    markPdfSaved();
+                    done(true, hadHome ? `✓ Saved ${fh.name}` : `✓ Saved ${fh.name}. That folder is now your save location.`);
                 } catch(e) {
                     console.error('savePDFFile:', e);
-                    showDialog('Not Saved', `${pdfFileName} could not be saved. Nothing was saved.\n\n${e.message}`);
-                    if (onDone) onDone(false);
+                    done(false, `Not saved to your folder (${e.message}). You can still print or share it.`, true);
                 }
                 return;
             }
@@ -4497,7 +4522,14 @@
             iosSafeDownload(url, pdfFileName);
             URL.revokeObjectURL(url);
             markPdfSaved();
-            if (onDone) onDone(true);
+            done(true, '✓ Downloaded ' + pdfFileName);
+        }
+
+        function dataUriToBlob(dataUri, type) {
+            const binary = atob(dataUri.split(',')[1]);
+            const bytes  = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            return new Blob([bytes], { type });
         }
 
         // ── Save Report File ───────────────────────────────────────────────────────
@@ -4670,8 +4702,12 @@
         // ── In-app PDF viewer ─────────────────────────────────────────────────────
         let pdfViewerFile = null;
 
-        async function showPdfViewer(blob, fileName) {
+        async function showPdfViewer(blob, fileName, note, warn) {
             pdfViewerFile = new File([blob], fileName, { type: 'application/pdf' });
+            const noteEl = document.getElementById('pdfViewerNote');
+            noteEl.textContent = note || '';
+            noteEl.className = 'pdf-viewer-note' + (warn ? ' warn' : '');
+            noteEl.style.display = note ? 'block' : 'none';
             const overlay = document.getElementById('pdfViewer');
             const pages   = document.getElementById('pdfViewerPages');
             document.getElementById('pdfViewerTitle').textContent = fileName;
@@ -4707,7 +4743,48 @@
             }
         }
 
+        // Print: draws each page as a sharp picture (about 200 dots per inch) and opens the phone's print screen
+        async function printPdfViewer() {
+            if (!pdfViewerFile) return;
+            if (typeof pdfjsLib === 'undefined') {
+                showDialog('Print Not Ready', 'Printing needs the internet the first time. Tap Share and pick a print or PDF app instead.');
+                return;
+            }
+            const btn = document.getElementById('pdfPrintBtn');
+            const label = btn.textContent;
+            btn.disabled = true; btn.textContent = '⏳ Preparing…';
+            try {
+                let box = document.getElementById('pdfPrintPages');
+                if (!box) { box = document.createElement('div'); box.id = 'pdfPrintPages'; document.body.appendChild(box); }
+                box.innerHTML = '';
+                const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await pdfViewerFile.arrayBuffer()) }).promise;
+                for (let p = 1; p <= pdf.numPages; p++) {
+                    const page = await pdf.getPage(p);
+                    const viewport = page.getViewport({ scale: 200 / 72 });
+                    const c = document.createElement('canvas');
+                    c.width = Math.round(viewport.width); c.height = Math.round(viewport.height);
+                    const ctx = c.getContext('2d');
+                    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+                    await page.render({ canvasContext: ctx, viewport }).promise;
+                    const img = document.createElement('img');
+                    img.src = c.toDataURL('image/png');
+                    box.appendChild(img);
+                    if (img.decode) await img.decode().catch(() => {});
+                }
+                document.body.classList.add('print-pdf');
+                window.print();
+            } catch(e) {
+                console.error('Print:', e);
+                showDialog('Print Failed', 'The print screen could not be opened. Tap Share and pick a print or PDF app instead.\n\n' + e.message);
+            } finally {
+                btn.disabled = false; btn.textContent = label;
+            }
+        }
+
         function closePdfViewer() {
+            document.body.classList.remove('print-pdf');
+            const pp = document.getElementById('pdfPrintPages');
+            if (pp) pp.innerHTML = '';
             document.getElementById('pdfViewer').classList.remove('show');
             document.getElementById('pdfViewerPages').innerHTML = '';
             pdfViewerFile = null;
