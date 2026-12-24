@@ -2203,7 +2203,7 @@
         }
 
         // Box around the printed text, leaving out torn paper edges and specks that touch the border
-        function scanTextBox(bin, alsoPaint) {
+        function scanTextBox(bin, alsoPaint, sides) {
             const W = bin.cols, H = bin.rows;
             const inv = new cv.Mat(), labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
             cv.bitwise_not(bin, inv);
@@ -2211,6 +2211,12 @@
             const band = Math.round(Math.min(W, H) * 0.03);
             let x0 = W, y0 = H, x1 = -1, y1 = -1, kept = 0;
             const drop = new Uint8Array(n);
+            const cand = [];
+            // Typical character height, to tell letters from bits of torn edge near the sides
+            const hts = [];
+            for (let i = 1; i < n; i++) if (stats.intAt(i, cv.CC_STAT_AREA) >= 12) hts.push(stats.intAt(i, cv.CC_STAT_HEIGHT));
+            hts.sort((p, q) => p - q);
+            const charH = hts.length ? hts[Math.floor(hts.length / 2)] : 10;
             for (let i = 1; i < n; i++) {
                 const x = stats.intAt(i, cv.CC_STAT_LEFT), y = stats.intAt(i, cv.CC_STAT_TOP);
                 const w = stats.intAt(i, cv.CC_STAT_WIDTH), h = stats.intAt(i, cv.CC_STAT_HEIGHT);
@@ -2219,19 +2225,51 @@
                 if (a < 12) continue;                                                    // dot (decimal point, period)
                 if (x <= band || y <= band || x + w >= W - band || y + h >= H - band) { drop[i] = 1; continue; }  // paper edge or background
                 if ((w > W * 0.6 && h < 6) || (h > H * 0.07 && w < Math.max(8, W * 0.025))) { drop[i] = 1; continue; }          // long thin line (fold or edge)
-                x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h); kept++;
+                // Small bits close to the sides with no letters next to them (torn edge, tear marks) are
+                // not printing. Decimal points and dots sit next to digits and letters, so they stay.
+                if (sides && h < charH * 0.7 &&
+                    (x + w / 2 < sides[0] + W * 0.08 || x + w / 2 > sides[1] - W * 0.08)) {
+                    let near = false;
+                    for (let j = 1; j < n && !near; j++) {
+                        if (j === i || stats.intAt(j, cv.CC_STAT_HEIGHT) < charH * 0.7) continue;
+                        const jx = stats.intAt(j, cv.CC_STAT_LEFT), jy = stats.intAt(j, cv.CC_STAT_TOP);
+                        const jw = stats.intAt(j, cv.CC_STAT_WIDTH), jh = stats.intAt(j, cv.CC_STAT_HEIGHT);
+                        const gx = Math.max(0, Math.max(jx - (x + w), x - (jx + jw)));
+                        const gy = Math.max(0, Math.max(jy - (y + h), y - (jy + jh)));
+                        if (gx < charH * 1.2 && gy < charH * 0.5) near = true;
+                    }
+                    if (!near) { drop[i] = 1; continue; }
+                }
+                // Bits of the paper's side edge: thin pieces right on the line between the corners
+                if (sides && w < W * 0.03 && h > w * 1.5 &&
+                    (Math.abs(x + w / 2 - sides[0]) < W * 0.03 || Math.abs(x + w / 2 - sides[1]) < W * 0.03)) { drop[i] = 1; continue; }
+                cand.push({ x, y, w, h });
             }
+            // The printed area: characters that have a neighbour of similar size on their row
+            // (bits of paper edge stand alone, so they don't stretch the box)
+            const big = cand.filter(c => c.h >= charH * 0.5);          // dots and dashes don't set the edges
+            const isNb = (c, o) => o !== c && o.h > c.h * 0.4 && o.h < c.h * 2.5 &&
+                Math.abs((o.y + o.h) - (c.y + c.h)) < Math.max(c.h, o.h) * 0.6 &&
+                Math.max(0, Math.max(o.x - (c.x + c.w), c.x - (o.x + o.w))) < charH * 2.5;
+            const nbs = big.map(c => big.filter(o => isNb(c, o)));
+            big.forEach((c, k) => { c.deg = nbs[k].length; });
+            big.forEach((c, k) => {
+                // part of a row of three or more (a pair of edge bits alone doesn't count)
+                const ok = c.deg >= 2 || (c.deg === 1 && nbs[k][0].deg >= 2);
+                if (ok) { x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y); x1 = Math.max(x1, c.x + c.w); y1 = Math.max(y1, c.y + c.h); kept++; }
+            });
             // Paint the paper edges and folds white so they don't show as black lines
             const L = labels.data32S, B = bin.data, P = alsoPaint ? alsoPaint.data : null;
             for (let p = 0; p < L.length; p++) if (drop[L[p]]) { B[p] = 255; if (P) P[p] = 255; }
             [inv, labels, stats, cents].forEach(m => m.delete());
             if (kept < 5 || x1 <= x0 || y1 <= y0) return null;
+            const tight = { x0, y0, x1, y1 };
             const pad = Math.round(W * 0.04);
             x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad);
             x1 = Math.min(W, x1 + pad); y1 = Math.min(H, y1 + pad);
-            // Only trim when it removes something worth it, and keep most of the width
-            if ((x1 - x0) * (y1 - y0) > W * H * 0.95) return null;
-            return new cv.Rect(x0, y0, x1 - x0, y1 - y0);
+            const rect = new cv.Rect(x0, y0, x1 - x0, y1 - y0);
+            rect.tight = tight;
+            return rect;
         }
 
         // Finds the printed lines: for each, its middle height, slope (dy/dx) and left/right ends
@@ -2343,29 +2381,38 @@
             return { lines: lines.length, avgDeg: +avg.toFixed(2), worstDeg: +worst.toFixed(2), topDeg: part(0, 1/3), midDeg: part(1/3, 2/3), bottomDeg: part(2/3, 1.01), leftLeanDeg: +deg(edge.b).toFixed(2) };
         }
 
-        // Torn or folded tops are common. Move the top two corners down to a line just above the first
-        // printed rows, running parallel to them, between the side edges. Bottom corners stay.
+        // Torn or folded tops are common, and corner lines can land on the printing. Using the printed
+        // text: move the top two corners to a line just above the first printed row, parallel to it,
+        // and push the side lines out so they never cut through printing.
         function scanRefineTop(src, quad) {
             const W = 600;
             const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
             const ratio = Math.max(d(quad[0], quad[3]), d(quad[1], quad[2])) / Math.max(1, Math.max(d(quad[0], quad[1]), d(quad[3], quad[2])));
             const H = Math.max(200, Math.min(3000, Math.round(W * ratio)));
+            const P = Math.round(W * 0.12), PY = Math.round(H * 0.03);          // look a little past the corners
+            const TW = W + 2 * P, TH = H + 2 * PY;
             const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, quad.flatMap(p => [p.x, p.y]));
-            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [P, PY, P + W, PY, P + W, PY + H, P, PY + H]);
             const M = cv.getPerspectiveTransform(srcTri, dstTri), Minv = cv.getPerspectiveTransform(dstTri, srcTri);
             const warped = new cv.Mat(), gray = new cv.Mat(), bin = new cv.Mat();
+            const toPhoto = pts => {
+                const m = cv.matFromArray(pts.length, 1, cv.CV_32FC2, pts.flat()), out = new cv.Mat();
+                cv.perspectiveTransform(m, out, Minv);
+                const r = pts.map((_, i) => ({ x: out.data32F[2 * i], y: out.data32F[2 * i + 1] }));
+                m.delete(); out.delete();
+                return r;
+            };
             try {
-                cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_AREA, cv.BORDER_REPLICATE);
+                cv.warpPerspective(src, warped, M, new cv.Size(TW, TH), cv.INTER_AREA, cv.BORDER_REPLICATE);
                 cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
                 cv.adaptiveThreshold(gray, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 25, 12);
-                // Printed lines away from the paper's edges
-                const band = W * 0.04;
-                const lines = scanTextLines(bin).filter(l => l.left > band && l.right < W - band && l.y > H * 0.01);
+                // Printed lines inside the paper
+                const lines = scanTextLines(bin).filter(l => l.left > P * 0.5 && l.right < TW - P * 0.5);
                 if (lines.length < 3) return quad;
                 const first = lines.slice(0, 3);
                 const hs = lines.map(l => l.h).sort((a, b) => a - b), lineH = hs[Math.floor(hs.length / 2)];
                 const sl = first.map(l => l.s).sort((a, b) => a - b)[1];             // middle slope of the top rows
-                // First printed row (big titles included): the highest spot where several characters start together
+                // Characters: printing of a normal size, inside the paper area or just past its sides
                 const inv = new cv.Mat(), labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
                 cv.bitwise_not(bin, inv);
                 const n = cv.connectedComponentsWithStats(inv, labels, stats, cents, 8, cv.CV_32S);
@@ -2373,30 +2420,40 @@
                 for (let i = 1; i < n; i++) {
                     const x = stats.intAt(i, cv.CC_STAT_LEFT), y = stats.intAt(i, cv.CC_STAT_TOP);
                     const w = stats.intAt(i, cv.CC_STAT_WIDTH), h = stats.intAt(i, cv.CC_STAT_HEIGHT);
-                    if (x <= band || x + w >= W - band || y <= 2) continue;              // torn edge, background
-                    if (h < lineH * 0.3 || h > lineH * 4 || w > W * 0.4) continue;       // specks, edge lines
-                    chars.push({ x: x + w / 2, h, top: y + sl * (W / 2 - (x + w / 2)) });  // top, as if the row were level
+                    if (x <= 2 || x + w >= TW - 2 || y <= PY || y + h >= TH - 2) continue;  // photo border
+                    if (h < lineH * 0.3 || h > lineH * 4 || w > W * 0.4 || w < 2) continue;   // specks, edge lines
+                    if (h > w * 4 && h > lineH * 1.5) continue;                               // thin upright edge bits
+                    chars.push({ x0: x, x1: x + w, x: x + w / 2, h, top: y + sl * (TW / 2 - (x + w / 2)) });
                 }
                 [inv, labels, stats, cents].forEach(m => m.delete());
-                chars.sort((a, b) => a.top - b.top);
+                // Keep characters that have neighbours on their row (real printing, not table texture)
+                const real = chars.filter(c => chars.some(o => o !== c && Math.abs(o.top - c.top) < lineH * 0.8 && Math.abs(o.x - c.x) < lineH * 3));
+                if (real.length < 10) return quad;
+                // Side lines: at least a small margin outside the printing
+                const margin = W * 0.05;
+                const minX = Math.min(...real.map(c => c.x0)), maxX = Math.max(...real.map(c => c.x1));
+                const xL = Math.min(P, minX - margin), xR = Math.max(P + W, maxX + margin);
+                // First printed row (big titles included): the highest spot where several characters start together
+                real.sort((a, b) => a.top - b.top);
                 let rowTop = null;
-                for (let i = 0; i < chars.length && rowTop === null; i++) {
-                    const win = Math.max(lineH * 1.2, chars[i].h * 0.7);   // capitals and small letters of one row start at different heights
-                    const together = chars.filter(c => c.top >= chars[i].top && c.top <= chars[i].top + win).length;
-                    if (together >= 4) rowTop = chars[i].top;
+                for (let i = 0; i < real.length && rowTop === null; i++) {
+                    const win = Math.max(lineH * 1.2, real[i].h * 0.7);   // capitals and small letters start at different heights
+                    const together = real.filter(c => c.top >= real[i].top && c.top <= real[i].top + win).length;
+                    if (together >= 4) rowTop = real[i].top;
                 }
                 if (rowTop === null) rowTop = first[0].y - first[0].h / 2;
-                const yMid = rowTop - Math.max(lineH * 1.5, H * 0.025);               // just above the first row
-                if (yMid < H * 0.02) return quad;                                      // already tight: leave as is
-                const yL = yMid + sl * (0 - W / 2), yR = yMid + sl * (W - W / 2);
-                if (yL < 0 || yR < 0 || yL > H * 0.5 || yR > H * 0.5) return quad;
-                const pts = cv.matFromArray(2, 1, cv.CV_32FC2, [0, yL, W, yR]), back = new cv.Mat();
-                cv.perspectiveTransform(pts, back, Minv);
-                const out = [{ x: back.data32F[0], y: back.data32F[1] }, { x: back.data32F[2], y: back.data32F[3] }, quad[2], quad[3]];
-                pts.delete(); back.delete();
+                let yMid = rowTop - Math.max(lineH * 1.5, H * 0.025);                 // just above the first row
+                if (yMid < PY + H * 0.02) yMid = null;                                  // top already tight: keep it
+                const topAt = x => yMid === null ? null : yMid + sl * (x - TW / 2);
+                // Top corners: on the new top line, or where they were, moved out to the new side lines
+                const yTL = topAt(xL), yTR = topAt(xR);
+                const oldTop = x => PY + (x - P) * 0;                                    // old top edge is y = PY in this view
+                const tl = [xL, yTL === null ? oldTop(xL) : yTL], tr = [xR, yTR === null ? oldTop(xR) : yTR];
+                if (tl[1] > PY + H * 0.5 || tr[1] > PY + H * 0.5 || tl[1] < 0 || tr[1] < 0) return quad;
+                const out = toPhoto([tl, tr, [xR, PY + H], [xL, PY + H]]);
                 return out;
             } catch (e) {
-                console.warn('Top corner refinement failed:', e);
+                console.warn('Corner refinement failed:', e);
                 return quad;
             } finally {
                 [srcTri, dstTri, M, Minv, warped, gray, bin].forEach(m => m.delete());
@@ -2412,8 +2469,12 @@
             let H = Math.round(W * hSrc / wSrc);
             if (H > 2800) { W = Math.round(W * 2800 / H); H = 2800; }
 
+            // Take a little extra around the corners, so printing that runs past a corner line is never cut
+            const padX = Math.round(W * 0.05), padY = Math.round(Math.min(H * 0.02, W * 0.05));
+            const iw = W, ih = H;
+            W = iw + 2 * padX; H = ih + 2 * padY;
             const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
-            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [padX, padY, padX + iw, padY, padX + iw, padY + ih, padX, padY + ih]);
             const M = cv.getPerspectiveTransform(srcTri, dstTri);
             const warped = new cv.Mat(), gray = new cv.Mat(), bg = new cv.Mat(), norm = new cv.Mat(), bin = new cv.Mat(), out = new cv.Mat();
             try {
@@ -2466,16 +2527,23 @@
             }
             // Trim to the printed text and paint torn edges, folds and specks white
             try {
-                const box = scanTextBox(bin, out);
+                const box = scanTextBox(bin, out, [padX, W - padX]);
                 const f = Math.max(6, Math.round(W / 60));
                 if (!box) cv.rectangle(out, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), f);
                 bin.delete();
                 if (box) {
                     const roi = out.roi(box), trimmed = roi.clone();
                     roi.delete(); out.delete();
-                    // The margin around the text is blank paper: make it pure white (clears smudges at torn edges)
-                    const band = Math.round(W * 0.025);
-                    cv.rectangle(trimmed, new cv.Point(0, 0), new cv.Point(trimmed.cols - 1, trimmed.rows - 1), new cv.Scalar(255), 2 * band);
+                    // Everything outside the printed area is blank margin: make it pure white
+                    // (clears paper edges, torn tips and any table showing at the sides)
+                    const m = Math.round(W * 0.012), t = box.tight;
+                    const ix0 = Math.max(0, t.x0 - box.x - m), iy0 = Math.max(0, t.y0 - box.y - m);
+                    const ix1 = Math.min(trimmed.cols, t.x1 - box.x + m), iy1 = Math.min(trimmed.rows, t.y1 - box.y + m);
+                    const white = new cv.Scalar(255);
+                    if (ix0 > 0) cv.rectangle(trimmed, new cv.Point(0, 0), new cv.Point(ix0 - 1, trimmed.rows - 1), white, -1);
+                    if (iy0 > 0) cv.rectangle(trimmed, new cv.Point(0, 0), new cv.Point(trimmed.cols - 1, iy0 - 1), white, -1);
+                    if (ix1 < trimmed.cols) cv.rectangle(trimmed, new cv.Point(ix1, 0), new cv.Point(trimmed.cols - 1, trimmed.rows - 1), white, -1);
+                    if (iy1 < trimmed.rows) cv.rectangle(trimmed, new cv.Point(0, iy1), new cv.Point(trimmed.cols - 1, trimmed.rows - 1), white, -1);
                     return trimmed;
                 }
             } catch (e) { console.warn('Trim failed:', e); }
