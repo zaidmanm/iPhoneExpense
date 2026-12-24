@@ -1129,7 +1129,7 @@
             </div>
 
             <div id="cropControls" class="crop-controls">
-                <button class="btn btn-success" onclick="togglePerspectiveMode()">📐 Straighten Receipt</button>
+                <button class="btn btn-success" onclick="scanStraightenFromEditor()">📐 Straighten Receipt</button>
                 <button class="btn btn-rotate" onclick="rotateCropImage(90)">↷ Rotate Right 90°</button>
             </div>
 
@@ -2460,6 +2460,65 @@
             }
         }
 
+        // Which way the printed lines run in a photo: 'horizontal', 'vertical' or null (can't tell)
+        function scanTextAxis(src) {
+            const scale = Math.min(1, 900 / Math.max(src.cols, src.rows));
+            const small = new cv.Mat(), gray = new cv.Mat(), bin = new cv.Mat(), m = new cv.Mat();
+            cv.resize(src, small, new cv.Size(Math.round(src.cols * scale), Math.round(src.rows * scale)), 0, 0, cv.INTER_AREA);
+            cv.cvtColor(small, gray, cv.COLOR_RGBA2GRAY);
+            cv.adaptiveThreshold(gray, bin, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, 21, 15);
+            const size = Math.max(small.cols, small.rows);
+            const evidence = (kw, kh, horizontal) => {
+                const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(kw, kh));
+                cv.dilate(bin, m, k); k.delete();
+                const contours = new cv.MatVector(), hier = new cv.Mat();
+                cv.findContours(m, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+                let total = 0;
+                for (let i = 0; i < contours.size(); i++) {
+                    const c = contours.get(i), r = cv.boundingRect(c); c.delete();
+                    const long = horizontal ? r.width : r.height, short = horizontal ? r.height : r.width;
+                    if (long > size * 0.06 && long < size * 0.7 && long > short * 5 && short < size * 0.04) total += long;
+                }
+                contours.delete(); hier.delete();
+                return total;
+            };
+            try {
+                const h = evidence(9, 1, true), v = evidence(1, 9, false);
+                if (h > v * 1.6) return 'horizontal';
+                if (v > h * 1.6) return 'vertical';
+                return null;
+            } finally { [small, gray, bin, m].forEach(x => x.delete()); }
+        }
+
+        // For a sideways photo: turn it a quarter so the lines run across, then read a little of the
+        // receipt both ways up and keep the way with more readable words.
+        // Returns 0, 90, 180 or 270: how far to turn the photo clockwise.
+        async function scanUprightTurn(src, readWords) {
+            if (scanTextAxis(src) !== 'vertical') return 0;
+            const turned = new cv.Mat();
+            cv.rotate(src, turned, cv.ROTATE_90_CLOCKWISE);
+            try {
+                if (!readWords) return 90;
+                const quad = scanFindCorners(turned);
+                const q = quad || [{ x: 0, y: 0 }, { x: turned.cols, y: 0 }, { x: turned.cols, y: turned.rows }, { x: 0, y: turned.rows }];
+                const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+                const W = 600, H = Math.round(W * Math.max(d(q[0], q[3]), d(q[1], q[2])) / Math.max(1, d(q[0], q[1])));
+                const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, q.flatMap(p => [p.x, p.y]));
+                const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+                const M = cv.getPerspectiveTransform(srcTri, dstTri), flat = new cv.Mat(), gray = new cv.Mat(), flip = new cv.Mat();
+                cv.warpPerspective(turned, flat, M, new cv.Size(W, H), cv.INTER_AREA, cv.BORDER_REPLICATE);
+                cv.cvtColor(flat, gray, cv.COLOR_RGBA2GRAY);
+                cv.rotate(gray, flip, cv.ROTATE_180);
+                // Only the upper part, so it's quick
+                const part = m => { const r = m.roi(new cv.Rect(0, 0, W, Math.max(50, Math.round(H * 0.5)))); const c = r.clone(); r.delete(); return c; };
+                const a = part(gray), b = part(flip);
+                [srcTri, dstTri, M, flat, gray, flip].forEach(m => m.delete());
+                const wa = await readWords(a), wb = await readWords(b);
+                a.delete(); b.delete();
+                return wb > wa ? 270 : 90;
+            } finally { turned.delete(); }
+        }
+
         function scanWarpClean(src, corners) {
             const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
             const wSrc = Math.max(d(corners[0], corners[1]), d(corners[3], corners[2]));
@@ -2626,10 +2685,70 @@
             const cropImage = document.getElementById('cropImage');
             document.getElementById('cropModal').classList.add('show');
             showStatus('⏳ Finding the receipt…', 'info');
-            const go = () => scanWhenReady(() => setTimeout(togglePerspectiveMode, 50));
-            cropImage.onload = function() { cropImage.onload = null; go(); };
-            cropImage.src = receiptImages[expenseId];
-            if (cropImage.complete && cropImage.naturalWidth) { cropImage.onload = null; go(); }
+            scanWhenReady(async () => {
+                // A sideways photo is turned upright first
+                try { await scanAutoOrient(expenseId); } catch (e) { console.warn('Turning upright failed:', e); }
+                if (currentCropExpenseId !== expenseId) return;     // closed meanwhile
+                const go = () => setTimeout(togglePerspectiveMode, 50);
+                cropImage.onload = function() { cropImage.onload = null; go(); };
+                cropImage.src = receiptImages[expenseId];
+                if (cropImage.complete && cropImage.naturalWidth) { cropImage.onload = null; go(); }
+            });
+        }
+
+        // Reads how many clear words a small black-and-white or gray picture has (for turning upright)
+        async function scanCountWords(grayMat) {
+            try {
+                const worker = await scanGetWorker();
+                const c = document.createElement('canvas');
+                cv.imshow(c, grayMat);
+                const { data } = await worker.recognize(c);
+                return (data.words || []).filter(w => w.confidence > 60 && /[A-Za-z0-9]{3,}/.test(w.text)).length;
+            } catch (e) { return 0; }
+        }
+
+        // Turns a sideways receipt photo upright (saved in place of the photo)
+        async function scanAutoOrient(expenseId) {
+            if (!openCvReady || !window.cv || !cv.Mat || !receiptImages[expenseId]) return;
+            const img = await scanLoadImage(receiptImages[expenseId]);
+            const c = document.createElement('canvas');
+            c.width = img.naturalWidth; c.height = img.naturalHeight;
+            c.getContext('2d').drawImage(img, 0, 0);
+            const src = cv.imread(c);
+            let turn = 0;
+            try {
+                if (scanTextAxis(src) === 'vertical') {
+                    showStatus('⏳ Turning the receipt upright…', 'info');
+                    turn = await scanUprightTurn(src, scanCountWords);
+                }
+            } finally { src.delete(); }
+            if (!turn) return;
+            const r = document.createElement('canvas');
+            const quarter = turn === 90 || turn === 270;
+            r.width = quarter ? img.naturalHeight : img.naturalWidth;
+            r.height = quarter ? img.naturalWidth : img.naturalHeight;
+            const ctx = r.getContext('2d');
+            ctx.translate(r.width / 2, r.height / 2);
+            ctx.rotate(turn * Math.PI / 180);
+            ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
+            const upright = r.toDataURL('image/jpeg', 0.88);
+            receiptImages[expenseId] = upright;
+            const preview = document.getElementById(`preview-${expenseId}`);
+            if (preview) {
+                preview.innerHTML = `<img src="${upright}" alt="Receipt" style="cursor: pointer;">`;
+                preview.querySelector('img').addEventListener('click', e => showReceiptModal(upright, e));
+            }
+            saveData();
+        }
+
+        // "Straighten Receipt" in the photo editor: same automatic corners as after a photo
+        function scanStraightenFromEditor() {
+            const cropImage = document.getElementById('cropImage');
+            showStatus('⏳ Finding the receipt…', 'info');
+            scanWhenReady(() => {
+                const ready = cropImage.decode ? cropImage.decode().catch(() => {}) : Promise.resolve();
+                ready.then(() => togglePerspectiveMode());
+            });
         }
 
         // Replaces the default corners with the receipt's corners when they can be found
