@@ -96,7 +96,7 @@
     </script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
-    <script async src="https://docs.opencv.org/4.5.2/opencv.js" onload="onOpenCvReady()"></script>
+    <script async src="https://docs.opencv.org/4.5.2/opencv.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/litepicker/dist/css/litepicker.css"/>
     <script src="https://cdn.jsdelivr.net/npm/litepicker/dist/litepicker.js"></script>
@@ -1467,6 +1467,20 @@
             console.log('OpenCV.js is ready');
         }
 
+        // The scanner library failed to download: try again once a few seconds later
+        let openCvRetried = false;
+        function onOpenCvError() {
+            if (openCvRetried) return;
+            openCvRetried = true;
+            setTimeout(() => {
+                const s = document.createElement('script');
+                s.async = true;
+                s.src = 'https://docs.opencv.org/4.5.2/opencv.js';
+                s.onload = onOpenCvReady;
+                document.head.appendChild(s);
+            }, 3000);
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
             // Initialize with one expense entry
             addExpense();
@@ -2001,6 +2015,7 @@
             currentCropExpenseId = null;
             scanAutoMode = false;
             scanScreenShot = false;
+            document.getElementById('statusMessage').style.display = 'none';
         }
 
         function rotateCropImage(degrees) {
@@ -2712,12 +2727,21 @@
             lang:     'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int'
         };
 
+        function scanReady() { return !!(openCvReady && window.cv && cv.Mat); }
+
         function scanWhenReady(fn) {
-            // The scanner library loads in the background when the app opens; wait a little for it
+            // The scanner library (about 8 MB) loads in the background when the app opens.
+            // It can take a while on a slow connection, so wait for it rather than giving up.
             const start = Date.now();
+            let told = false;
             (function check() {
-                if ((openCvReady && window.cv && cv.Mat) || Date.now() - start > 8000) fn();
-                else setTimeout(check, 300);
+                if (!document.getElementById('cropModal').classList.contains('show')) return; // closed meanwhile
+                if (scanReady() || Date.now() - start > 60000) return fn();
+                if (!told && Date.now() - start > 1500) {
+                    told = true;
+                    showStatus('⏳ Loading the scanner… this can take up to a minute on a slow connection', 'info');
+                }
+                setTimeout(check, 300);
             })();
         }
 
@@ -3022,8 +3046,11 @@
                     document.getElementById('scanHint').textContent = scanScreenShot
                         ? '✂️ Drag a corner to trim the box, then tap Apply to shrink and save'
                         : "📍 Drag any corner that isn't on the receipt's corner, then tap Apply";
-                    showStatus(scanScreenShot ? '✓ Screenshot: the whole picture is in the box.'
-                        : autoFound ? '✓ Corners found. Drag any that are off.' : 'Drag the corners to the receipt edges', 'success');
+                    if (!scanScreenShot && !autoFound && !scanReady())
+                        showStatus("⚠️ The scanner didn't load (check the connection). Drag the corners yourself, or close and try again.", 'error');
+                    else
+                        showStatus(scanScreenShot ? '✓ Screenshot: the whole picture is in the box.'
+                            : autoFound ? '✓ Corners found. Drag any that are off.' : "Couldn't find the receipt's corners. Drag them to the receipt edges.", 'success');
                 } catch (e) {
                     showStatus('❌ Drawing failed: ' + e.message, 'error');
                     return false;
@@ -3083,10 +3110,9 @@
                 statusDiv.style.color = '#856404';
             }
             
-            // Auto-hide after 3 seconds
-            setTimeout(() => {
-                statusDiv.style.display = 'none';
-            }, 3000);
+            // Waiting and warning messages stay until replaced; good news hides after 4 seconds
+            clearTimeout(showStatus.timer);
+            if (type === 'success') showStatus.timer = setTimeout(() => { statusDiv.style.display = 'none'; }, 4000);
         }
 
         function detectDocumentEdges(img, canvas, ctx) {

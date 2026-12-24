@@ -11,7 +11,10 @@
 // The old cache is deleted on activate so users always get fresh code.
 // ──────────────────────────────────────────────────────────────────────────────
 
-const CACHE_VERSION = 'orics-v34';   // ← bump this on every deploy
+const CACHE_VERSION = 'orics-v35';   // ← bump this on every deploy
+// Libraries (scanner, PDF, fonts) never change at a given address, so they live in their
+// own cache that is NOT wiped on deploy. Otherwise every update re-downloads the 8 MB scanner.
+const LIB_CACHE = 'orics-libs-1';
 
 const APP_SHELL = [
     './index.html',
@@ -40,7 +43,7 @@ self.addEventListener('activate', event => {
     event.waitUntil(
         caches.keys().then(keys =>
             Promise.all(
-                keys.filter(k => k !== CACHE_VERSION).map(k => caches.delete(k))
+                keys.filter(k => k !== CACHE_VERSION && k !== LIB_CACHE).map(k => caches.delete(k))
             )
         ).then(() => self.clients.claim())   // take over existing tabs immediately
     );
@@ -60,9 +63,10 @@ self.addEventListener('fetch', event => {
             caches.match(request).then(cached => {
                 if (cached) return cached;
                 return fetch(request).then(response => {
-                    if (response.ok) {
+                    // Scripts from other sites come back "opaque" (status 0); keep those too
+                    if (response.ok || response.type === 'opaque') {
                         const clone = response.clone();
-                        caches.open(CACHE_VERSION).then(c => c.put(request, clone));
+                        caches.open(LIB_CACHE).then(c => c.put(request, clone)).catch(() => {});
                     }
                     return response;
                 }).catch(() => cached); // offline and not cached → nothing (lib fails gracefully)
