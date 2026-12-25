@@ -10,62 +10,13 @@
     <meta name="apple-mobile-web-app-title" content="Expenses">
     <meta name="theme-color" content="#0f1f3d">
     <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <script>
-        // Generate 💸 emoji icon and inject PWA manifest at startup
+        // App icon and install details are in manifest.webmanifest (icon-192.png, icon-512.png)
         (function() {
-            function makeEmojiIcon(size) {
-                const c = document.createElement('canvas');
-                c.width = c.height = size;
-                const ctx = c.getContext('2d');
-                // Navy rounded background
-                ctx.fillStyle = '#0f1f3d';
-                const r = size * 0.22;
-                ctx.beginPath();
-                ctx.moveTo(r, 0); ctx.lineTo(size - r, 0);
-                ctx.quadraticCurveTo(size, 0, size, r);
-                ctx.lineTo(size, size - r);
-                ctx.quadraticCurveTo(size, size, size - r, size);
-                ctx.lineTo(r, size);
-                ctx.quadraticCurveTo(0, size, 0, size - r);
-                ctx.lineTo(0, r);
-                ctx.quadraticCurveTo(0, 0, r, 0);
-                ctx.closePath();
-                ctx.fill();
-                // Emoji
-                ctx.font = `${size * 0.58}px serif`;
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.fillText('💸', size / 2, size * 0.54);
-                return c.toDataURL('image/png');
-            }
             window.addEventListener('DOMContentLoaded', function() {
-                const icon180 = makeEmojiIcon(180);
-                const icon192 = makeEmojiIcon(192);
-                const icon512 = makeEmojiIcon(512);
-                // Apple touch icon
-                const link = document.createElement('link');
-                link.rel = 'apple-touch-icon';
-                link.href = icon180;
-                document.head.appendChild(link);
-                // Web app manifest
-                const manifest = {
-                    name: 'ORICS Expense Report',
-                    short_name: 'Expenses',
-                    start_url: window.location.href.split('?')[0],
-                    display: 'standalone',
-                    background_color: '#0f1f3d',
-                    theme_color: '#0f1f3d',
-                    icons: [
-                        { src: icon192, sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
-                        { src: icon512, sizes: '512x512', type: 'image/png', purpose: 'any maskable' }
-                    ]
-                };
-                const blob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
-                const mLink = document.createElement('link');
-                mLink.rel = 'manifest';
-                mLink.href = URL.createObjectURL(blob);
-                document.head.appendChild(mLink);
-
                 // ── Service Worker registration ──────────────────────
                 // Only register on the real GitHub Pages domain — not in preview/iframe environments
                 const isGitHubPages = location.hostname.endsWith('github.io');
