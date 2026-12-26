@@ -5183,7 +5183,8 @@
                     : 'color:var(--ash);';
                 const paidLabel = report.paid ? '✓ Paid' : 'Paid?';
                 const fileDim  = report.hasPdfFile ? '' : 'opacity:0.3;';
-                const loadDim  = report.hasFile    ? '' : 'opacity:0.3;';
+                // LOAD works from the report file or from the PDF (the report is kept inside it)
+                const loadDim  = (report.hasFile || report.hasPdfFile) ? '' : 'opacity:0.3;';
 
                 html += `
                     <div class="payment-item ${paidClass}" id="pi-${index}" onclick="togglePaymentItem(${index})">
