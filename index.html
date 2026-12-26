@@ -1989,8 +1989,9 @@
                 ctx.rotate(degrees * Math.PI / 180);
                 ctx.drawImage(img, -img.width / 2, -img.height / 2);
                 
-                const rotatedRaw = canvas.toDataURL('image/jpeg', 0.95);
-                compressImage(rotatedRaw, 1800, 0.88, function(rotatedImage) {
+                // Turned once and saved once (no extra shrinking for a picture under the size target)
+                const rotatedRaw = scanReencode(canvas);
+                (function(rotatedImage) {
                     cropImage.onload = function() { cropImage.onload = null; scanFitImage(); };
                     cropImage.src = rotatedImage;
                     receiptImages[currentCropExpenseId] = rotatedImage;
@@ -2004,7 +2005,7 @@
                     }
                     
                     saveData();
-                });
+                })(rotatedRaw);
             };
             img.src = cropImage.src;
         }
@@ -2509,14 +2510,17 @@
             } finally { turned.delete(); }
         }
 
-        function scanWarpClean(src, corners) {
+        // plain = the picture is already gray (scanned before): only straighten it to the corners,
+        // with no more shadow, contrast or speck changes
+        function scanWarpClean(src, corners, plain) {
             const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
             const wSrc = Math.max(d(corners[0], corners[1]), d(corners[3], corners[2]));
             const hSrc = Math.max(d(corners[0], corners[3]), d(corners[1], corners[2]));
-            // Sharp enough to read, small enough to store: about 900 px wide, at most 2800 px tall
-            let W = Math.round(Math.min(900, Math.max(500, wSrc)));
-            let H = Math.round(W * hSrc / wSrc);
-            if (H > 2800) { W = Math.round(W * 2800 / H); H = 2800; }
+            // Keep every pixel inside the corners: same size as in the picture (only a safety cap
+            // for huge pictures). Shrinking, if needed, happens later and only over the size target.
+            let W = Math.max(1, Math.round(wSrc)), H = Math.max(1, Math.round(hSrc));
+            const cap = 4000 / Math.max(W, H);
+            if (cap < 1) { W = Math.round(W * cap); H = Math.round(H * cap); }
 
             // The 4 corners are final: the picture is stretched exactly to them, with no extra
             // straightening, bending, turning or trimming afterwards (only the gray clean-up below)
@@ -2527,6 +2531,7 @@
             try {
                 cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
                 cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+                if (plain) { gray.copyTo(out); return out; }
                 // Even out shadows: estimate the paper brightness without the text, then divide it out
                 const k = Math.max(9, Math.round(W / 50)) | 1;
                 const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k));
@@ -2716,7 +2721,7 @@
             ctx.translate(r.width / 2, r.height / 2);
             ctx.rotate(turn * Math.PI / 180);
             ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
-            const upright = r.toDataURL('image/jpeg', 0.88);
+            const upright = scanReencode(r);
             receiptImages[expenseId] = upright;
             const preview = document.getElementById(`preview-${expenseId}`);
             if (preview) {
@@ -2897,7 +2902,7 @@
 
         // Saves an upside-down receipt turned the right way up
         function scanSaveTurned(expenseId, canvas) {
-            const url = canvas.toDataURL('image/jpeg', 0.75);
+            const url = scanReencode(canvas);
             receiptImages[expenseId] = url;
             const preview = document.getElementById(`preview-${expenseId}`);
             if (preview) {
@@ -3503,13 +3508,24 @@
                     return;
                 }
                 let src = cv.imread(tempCanvas);
-                const bin = scanWarpClean(src, scanOrderQuad(srcCorners));
+                const already = scanIsGrayImage(src);      // scanned before: no more clean-up
+                const nw = cropImage.naturalWidth, nh = cropImage.naturalHeight;
+                const whole = [[0, 0], [nw, 0], [nw, nh], [0, nh]].every(([cx, cy], i) => {
+                    const p = scanOrderQuad(srcCorners)[i];
+                    return Math.abs(p.x - cx) <= nw * 0.01 && Math.abs(p.y - cy) <= nh * 0.01;
+                });
+                if (already && whole) {
+                    // Gray already and nothing cut off: keep the picture exactly as it is
+                    src.delete();
+                    scanSaveImage(expId, receiptImages[expId]);
+                    return;
+                }
+                const bin = scanWarpClean(src, scanOrderQuad(srcCorners), already);
                 src.delete();
                 const outputCanvas = document.createElement('canvas');
                 cv.imshow(outputCanvas, bin);
                 bin.delete();
-                // Smooth grayscale scan: JPEG keeps it small (about 40-90 KB)
-                scanSaveImage(expId, outputCanvas.toDataURL('image/jpeg', 0.75));
+                scanSaveImage(expId, scanEncode(outputCanvas, already ? 0.9 : 0.8));
             } catch (e) {
                 showStatus('❌ Correction failed - ' + e.message, 'error');
                 setTimeout(() => {
@@ -3518,11 +3534,48 @@
             }
         }
 
-        // Crops a screenshot and shrinks it: gray, at most 900 px wide, JPEG
+        // Size target for a saved receipt picture. A picture at or under it is never shrunk;
+        // a bigger one is shrunk in small steps until it fits (never below 900 px wide).
+        const SCAN_TARGET_BYTES = 200 * 1024;
+        function scanDataBytes(url) { return Math.round((url.length - url.indexOf(',') - 1) * 3 / 4); }
+        function scanEncode(canvas, quality) {
+            let c = canvas, url = c.toDataURL('image/jpeg', quality);
+            while (scanDataBytes(url) > SCAN_TARGET_BYTES && c.width > 900) {
+                const n = document.createElement('canvas');
+                const f = Math.max(900 / c.width, 0.85);
+                n.width = Math.round(c.width * f); n.height = Math.round(c.height * f);
+                const ctx = n.getContext('2d');
+                ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(c, 0, 0, n.width, n.height);
+                c = n; url = c.toDataURL('image/jpeg', quality);
+            }
+            return url;
+        }
+
+        // Saves a picture that was only turned: a finished gray scan keeps its pixels (size-target rule),
+        // a camera photo that isn't scanned yet keeps its size at high quality
+        function scanReencode(canvas) {
+            return scanCanvasIsGray(canvas) ? scanEncode(canvas, 0.92) : canvas.toDataURL('image/jpeg', 0.92);
+        }
+
+        function scanCanvasIsGray(canvas) {
+            try {
+                const p = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+                const n = p.length / 4, step = Math.max(1, Math.floor(n / 20000));
+                let colored = 0, seen = 0;
+                for (let i = 0; i < n; i += step) {
+                    const o = i * 4;
+                    if (Math.abs(p[o] - p[o + 1]) > 8 || Math.abs(p[o + 1] - p[o + 2]) > 8 || Math.abs(p[o] - p[o + 2]) > 8) colored++;
+                    seen++;
+                }
+                return colored / seen < 0.003;
+            } catch (e) { return false; }
+        }
+
+        // Crops a screenshot: gray, full resolution unless it's over the size target
         function scanShrinkScreen(fromCanvas, x, y, w, h) {
-            const s = Math.min(1, 900 / w);
             const out = document.createElement('canvas');
-            out.width = Math.max(1, Math.round(w * s)); out.height = Math.max(1, Math.round(h * s));
+            out.width = Math.max(1, Math.round(w)); out.height = Math.max(1, Math.round(h));
             const ctx = out.getContext('2d');
             ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
             ctx.drawImage(fromCanvas, x, y, w, h, 0, 0, out.width, out.height);
@@ -3532,7 +3585,7 @@
                 p[i] = p[i + 1] = p[i + 2] = g;
             }
             ctx.putImageData(d, 0, 0);
-            return out.toDataURL('image/jpeg', 0.72);
+            return scanEncode(out, 0.8);
         }
 
         // Saves the finished picture, shows it, backs it up and reads the amount
