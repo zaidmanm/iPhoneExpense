@@ -11,7 +11,7 @@
 // The old cache is deleted on activate so users always get fresh code.
 // ──────────────────────────────────────────────────────────────────────────────
 
-const CACHE_VERSION = 'orics-v45';   // ← bump this on every deploy
+const CACHE_VERSION = 'orics-v46';   // ← bump this on every deploy
 // Libraries (scanner, PDF, fonts) never change at a given address, so they live in their
 // own cache that is NOT wiped on deploy. Otherwise every update re-downloads the 8 MB scanner.
 const LIB_CACHE = 'orics-libs-1';

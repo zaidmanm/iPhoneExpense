@@ -1442,6 +1442,14 @@
             loadMileageRate();
             loadSubmittedReports();
             initBackupSystem();
+            // Tidy up: app copies of reports that are no longer in Payment Tracking
+            setTimeout(async () => {
+                const keep = new Set(submittedReports.map(r => String(r.reportNumber)));
+                for (const k of await idbKeys()) {
+                    const m = /^(pdf_|json_)(.+)$/.exec(String(k));
+                    if (m && !keep.has(m[2])) idbDelete(k);
+                }
+            }, 3000);
             // Ask the phone to keep the app's storage (receipt pictures) even when space runs low
             if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
@@ -4290,11 +4298,29 @@
         function loadReportFromTracking(index) {
             const report = submittedReports[index];
             if (!report) return;
-            const doLoad = function() {
+            const doLoad = async function() {
                 closePaymentTracking();
-                openReportFileForAction(report.fileName || null, function(reportFile) {
-                    loadReportData(reportFile.formData);
-                }, report.reportNumber);
+                const num = report.reportNumber;
+                const done = rf => loadReportData(rf.formData);
+                // A report file saved with Save comes first
+                if (await getSavedHandle('rfh_' + num)) return openReportFileForAction(report.fileName || null, done, num);
+                // Otherwise the report kept inside its PDF in the save folder
+                const ph = await getSavedHandle('pfh_' + num);
+                if (ph) {
+                    let file = null;
+                    if (await ensurePerm(ph, 'read')) { try { file = await ph.getFile(); } catch(e) {} }
+                    const copy = await idbGet('json_' + num);         // only reports saved before this version
+                    if (!file) {
+                        if (copy && copy.formData) return done(copy);
+                        return showDialog('File Moved Out', `${ph.name || report.pdfFileName} is no longer in your save folder (it was moved or deleted).`);
+                    }
+                    const data = await reportDataFromPdf(file);
+                    if (data) { idbDelete('json_' + num); return done(data); }
+                    if (copy && copy.formData) return done(copy);
+                    return showDialog('Report Not Inside PDF',
+                        `${ph.name} was made before the app kept the report inside the PDF, so it can't be loaded from it.\n\nUse Load → Browse for its report file instead.`);
+                }
+                openReportFileForAction(report.fileName || null, done, num);
             };
             const currentReport = document.getElementById('reportNumber').value;
             if (currentReport) {
@@ -4348,21 +4374,22 @@
 
             const trackIdx = existingIndex >= 0 ? existingIndex : 0;
 
-            // Store PDF blob in IndexedDB for later email use
-            if (pdfDataUri) {
-                try {
-                    const base64  = pdfDataUri.split(',')[1];
-                    const binary  = atob(base64);
-                    const bytes   = new Uint8Array(binary.length);
-                    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-                    const pdfBlob = new Blob([bytes], { type: 'application/pdf' });
-                    idbPut('pdf_' + reportNumber, pdfBlob);
-                } catch(e) { console.warn('Could not store PDF in IDB:', e); }
-            }
+            // No app copy of the PDF: it's read from your save folder when needed
 
             // Save PDF first via file picker, then silently overwrite JSON if already saved
+            // The report itself rides inside the PDF (after its end mark, which PDF readers skip),
+            // so LOAD can rebuild the report from the PDF in your save folder
+            let pdfToSave = pdfDataUri;
+            try {
+                // One PDF comment line (lines starting with % are ignored by PDF readers), followed by
+                // the file's own closing lines again, so every reader still finds where the PDF ends
+                const raw = atob(pdfDataUri.split(',')[1]);
+                const tail = raw.slice(raw.lastIndexOf('startxref'));
+                pdfToSave = new Blob([dataUriToBlob(pdfDataUri, 'application/pdf'),
+                    '\n' + PDF_DATA_MARK + JSON.stringify(reportFileCopy(reportFile)) + '\n' + tail], { type: 'application/pdf' });
+            } catch(e) { console.warn('Report data not added to PDF:', e); }
             // Save the PDF (no questions when this report was saved before), then show it ready to print
-            savePDFFile(pdfDataUri, pdfFileName, trackIdx, function(saved, note, warn, pdfBlob) {
+            savePDFFile(pdfToSave, pdfFileName, trackIdx, function(saved, note, warn, pdfBlob) {
                 if (saved) saveReportFileSilent(reportFile, trackIdx);
                 showPdfViewer(pdfBlob, pdfFileName, note, warn);
             }, reportNumber);
@@ -4390,11 +4417,12 @@
             listEl.innerHTML = '<div style="text-align:center;padding:20px;color:var(--ash);font-size:13px;">Checking PDF availability…</div>';
             emailPdfAvailability = {};
 
-            // Check IDB availability for each report
+            // A report can be emailed when its PDF is linked in the save folder (or an older app copy exists)
             for (const report of submittedReports) {
                 try {
-                    const blob = await idbGet('pdf_' + report.reportNumber);
-                    emailPdfAvailability[report.reportNumber] = !!(blob && blob.size > 0);
+                    const linked = await getSavedHandle('pfh_' + report.reportNumber);
+                    const blob = linked ? null : await idbGet('pdf_' + report.reportNumber);
+                    emailPdfAvailability[report.reportNumber] = !!linked || !!(blob && blob.size > 0);
                 } catch(e) {
                     emailPdfAvailability[report.reportNumber] = false;
                 }
@@ -4419,9 +4447,29 @@
             updateEmailSelCount();
         }
 
-        function promptPickPdfForReport(idx) {
+        async function promptPickPdfForReport(idx) {
             const report = submittedReports[idx];
             if (!report) return;
+            if ('showOpenFilePicker' in window) {
+                // Link the file in the save folder; no copy is kept
+                try {
+                    const opts = { types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }], multiple: false };
+                    const home = await getSavedHandle('saveHome');
+                    if (home) opts.startIn = home;
+                    let h;
+                    try { [h] = await window.showOpenFilePicker(opts); }
+                    catch(e) { if (e.name === 'AbortError') return; delete opts.startIn; [h] = await window.showOpenFilePicker(opts); }
+                    await idbPut('pfh_' + report.reportNumber, h);
+                    emailPdfAvailability[report.reportNumber] = true;
+                    const item = document.getElementById('email-item-' + idx), check = document.getElementById('email-check-' + idx);
+                    const badge = document.getElementById('email-badge-' + idx);
+                    if (item) { item.classList.remove('no-pdf'); item.onclick = function() { toggleEmailItem(idx); }; item.classList.add('selected'); }
+                    if (check) check.textContent = '✓';
+                    if (badge) { badge.textContent = 'PDF ✓'; badge.className = 'email-pdf-badge ready'; }
+                    updateEmailSelCount();
+                } catch(e) { if (e.name !== 'AbortError') showDialog('Error', 'Could not link PDF: ' + e.message); }
+                return;
+            }
 
             const input = document.createElement('input');
             input.type = 'file';
@@ -4510,9 +4558,9 @@
             const missing = [];
             for (const report of selected) {
                 try {
-                    const blob = await idbGet('pdf_' + report.reportNumber);
+                    const blob = await readReportPdf(report.reportNumber);
                     if (blob && blob.size > 0) {
-                        files.push(new File([blob], report.pdfFileName || `Report_${report.reportNumber}.pdf`, { type: 'application/pdf' }));
+                        files.push(new File([await pdfWithoutReportData(blob)], report.pdfFileName || `Report_${report.reportNumber}.pdf`, { type: 'application/pdf' }));
                     } else {
                         missing.push(report.reportNumber);
                     }
@@ -4520,7 +4568,7 @@
             }
 
             if (missing.length > 0 && files.length === 0) {
-                showDialog('PDFs Not Found', `Could not find PDFs for report(s): ${missing.join(', ')}.\n\nPlease re-export those reports as PDF first, then try again.`);
+                showDialog('PDFs Not Found', `Could not find PDFs for report(s): ${missing.join(', ')}.\n\nThey may have been moved out of your save folder. Re-export them, or tap the report to pick its PDF.`);
                 return;
             }
 
@@ -4580,6 +4628,30 @@
                 await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
                 db.close();
             } catch(e) { console.warn('idbPut:', e); }
+        }
+
+        async function idbDelete(key) {
+            try {
+                const db = await openIDB();
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).delete(key);
+                await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
+                db.close();
+            } catch(e) { console.warn('idbDelete:', e); }
+        }
+
+        async function idbKeys() {
+            try {
+                const db = await openIDB();
+                const tx = db.transaction(IDB_STORE, 'readonly');
+                const keys = await new Promise((res, rej) => {
+                    const req = tx.objectStore(IDB_STORE).getAllKeys();
+                    req.onsuccess = e => res(e.target.result || []);
+                    req.onerror   = e => rej(e.target.error);
+                });
+                db.close();
+                return keys;
+            } catch(e) { return []; }
         }
 
         async function idbGet(key) {
@@ -4708,7 +4780,7 @@
         //   • First save of this report → the save screen, once.
         // onDone(saved, note) — saved is true only when the PDF was written; note says what happened.
         async function savePDFFile(pdfDataUri, pdfFileName, trackingIndex, onDone, reportNumber) {
-            const pdfBlob = dataUriToBlob(pdfDataUri, 'application/pdf');
+            const pdfBlob = pdfDataUri instanceof Blob ? pdfDataUri : dataUriToBlob(pdfDataUri, 'application/pdf');
             const done = (saved, note, warn) => { if (onDone) onDone(saved, note, warn, pdfBlob); };
 
             const markPdfSaved = () => {
@@ -4751,6 +4823,44 @@
             done(true, '✓ Downloaded ' + pdfFileName);
         }
 
+        const PDF_DATA_MARK = '%ORICS-REPORT-DATA:';
+
+        // The PDF of a report: the file in the save folder, or an older app copy
+        async function readReportPdf(reportNumber) {
+            const h = await getSavedHandle('pfh_' + reportNumber);
+            if (h && await ensurePerm(h, 'read')) {
+                try { return await h.getFile(); } catch(e) {}
+            }
+            const copy = await idbGet('pdf_' + reportNumber);
+            return (copy && copy.size > 0) ? copy : null;
+        }
+
+        // The PDF without the report data kept inside it (for email and sharing)
+        async function pdfWithoutReportData(blob) {
+            try {
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                const mark = new TextEncoder().encode('\n' + PDF_DATA_MARK);
+                outer: for (let i = bytes.length - mark.length; i >= 0; i--) {
+                    for (let j = 0; j < mark.length; j++) if (bytes[i + j] !== mark[j]) continue outer;
+                    return new Blob([bytes.subarray(0, i)], { type: 'application/pdf' });
+                }
+            } catch(e) {}
+            return blob;
+        }
+
+        // Reads the report kept inside an exported PDF (null for PDFs made before this was added)
+        async function reportDataFromPdf(file) {
+            try {
+                const text = await file.text();
+                const at = text.lastIndexOf(PDF_DATA_MARK);
+                if (at < 0) return null;
+                const start = at + PDF_DATA_MARK.length;
+                const end = text.indexOf('\n', start);
+                const data = JSON.parse(text.slice(start, end < 0 ? undefined : end).trim());
+                return (data && data.formData) ? data : null;
+            } catch(e) { return null; }
+        }
+
         function dataUriToBlob(dataUri, type) {
             const binary = atob(dataUri.split(',')[1]);
             const bytes  = new Uint8Array(binary.length);
@@ -4765,7 +4875,6 @@
             const json = JSON.stringify(reportFile, null, 2);
             const reportNumber = reportFile.formData && reportFile.formData.reportNumber;
             if (!reportNumber) return;
-            try { await idbPut('json_' + reportNumber, reportFileCopy(reportFile)); } catch(e) {}
             if (!('showSaveFilePicker' in window)) return;
             try {
                 const handle = await getSavedHandle('rfh_' + reportNumber);
@@ -4794,7 +4903,6 @@
                     r.hasFile = true;
                     updatePaymentList();
                 }
-                if (rn) idbPut('json_' + rn, reportFileCopy(reportFile)).catch(() => {});
             };
 
             if ('showSaveFilePicker' in window) {
@@ -4826,12 +4934,16 @@
         async function openFileForAction(fileName, type, onData, reportNumber) {
             const isPdf  = type === 'pdf';
             const mimeType = isPdf ? 'application/pdf' : 'application/json';
-            const ext      = isPdf ? ['.pdf'] : ['.json'];
+            const ext      = isPdf ? ['.pdf'] : ['.json', '.pdf'];
             const desc     = isPdf ? 'PDF Document' : 'ORICS Report';
 
             const deliver = async (file) => {
                 if (isPdf) {
                     onData(new Blob([await file.arrayBuffer()], { type: mimeType }));
+                } else if (/\.pdf$/i.test(file.name || '') || file.type === 'application/pdf') {
+                    const data = await reportDataFromPdf(file);
+                    if (!data) { showDialog('Report Not Inside PDF', 'This PDF was made before the app kept the report inside it. Pick its report file (.json) instead.'); return; }
+                    onData(data);
                 } else {
                     const text = await file.text();
                     const data = JSON.parse(text);
@@ -4844,13 +4956,24 @@
             };
 
             if (reportNumber) {
-                // 1. The file this report was saved to
+                // 1. The file in your save folder (the app keeps no copy of its own)
                 const h = await getSavedHandle((isPdf ? 'pfh_' : 'rfh_') + reportNumber);
-                if (h && await ensurePerm(h, 'read')) {
-                    try { await deliver(await h.getFile()); return; }
-                    catch(e) { console.warn('Remembered file could not be opened:', e.message); }
+                if (h) {
+                    let file = null;
+                    if (await ensurePerm(h, 'read')) {
+                        try { file = await h.getFile(); }
+                        catch(e) { console.warn('Saved file could not be opened:', e.message); }
+                    }
+                    if (file) {
+                        await deliver(file);
+                        idbDelete((isPdf ? 'pdf_' : 'json_') + reportNumber);   // an older app copy isn't needed
+                        return;
+                    }
+                    showDialog('File Moved Out',
+                        `${h.name || fileName} is no longer in your save folder (it was moved or deleted).`);
+                    return;
                 }
-                // 2. The app's own copy
+                // 2. Reports saved before this version may still have the app's own copy
                 const copy = await idbGet((isPdf ? 'pdf_' : 'json_') + reportNumber);
                 if (copy) {
                     if (isPdf && copy.size > 0) { onData(copy); return; }
@@ -4873,7 +4996,8 @@
 
             // 4. Open screen, starting in the usual save folder
             if ('showOpenFilePicker' in window) {
-                const pickerOpts = { types: [{ description: desc, accept: { [mimeType]: ext } }], multiple: false };
+                const accept = isPdf ? { 'application/pdf': ['.pdf'] } : { 'application/json': ['.json'], 'application/pdf': ['.pdf'] };
+                const pickerOpts = { types: [{ description: desc, accept }], multiple: false };
                 const home = await getSavedHandle('saveHome');
                 if (home) pickerOpts.startIn = home;
                 const useHandle = async (handle) => {
@@ -5018,7 +5142,8 @@
 
         async function sharePdfViewer() {
             if (!pdfViewerFile) return;
-            const files = [pdfViewerFile];
+            const clean = new File([await pdfWithoutReportData(pdfViewerFile)], pdfViewerFile.name, { type: 'application/pdf' });
+            const files = [clean];
             if (navigator.canShare && navigator.canShare({ files })) {
                 try { await navigator.share({ files, title: pdfViewerFile.name }); }
                 catch(e) { if (e.name !== 'AbortError') showDialog('Error', e.message); }
@@ -5152,6 +5277,8 @@
                     saveSubmittedReports();
                     scheduleBackupWrite();
                     updatePaymentList();
+                    // Remove the app's own copies of it (your files in the save folder stay)
+                    ['pdf_', 'json_'].forEach(p => idbDelete(p + report.reportNumber));
                 }
             );
         }
