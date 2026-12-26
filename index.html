@@ -1442,6 +1442,8 @@
             loadMileageRate();
             loadSubmittedReports();
             initBackupSystem();
+            // Ask the phone to keep the app's storage (receipt pictures) even when space runs low
+            if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
             // Auto-save data whenever any input changes
             document.addEventListener('input', debounce(saveData, 1000));
@@ -1494,6 +1496,66 @@
             setTimeout(restore, 300);
         }
 
+        // ── Receipt pictures storage ──────────────────────────────────────────────
+        // Kept in IndexedDB (the phone's large app storage, hundreds of MB) instead of
+        // localStorage (about 5 MB for everything). Older copies in localStorage move over once.
+        const RECEIPT_IDB_KEY = 'receiptImages';
+        let receiptStoreWarned = false;
+
+        async function idbPutStrict(key, value) {
+            const db = await openIDB();
+            try {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).put(value, key);
+                await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); });
+            } finally { db.close(); }
+        }
+
+        let receiptSaveChain = Promise.resolve();
+        function saveReceiptStore() {
+            const snapshot = Object.assign({}, receiptImages);
+            receiptSaveChain = receiptSaveChain.then(async () => {
+                try {
+                    await idbPutStrict(RECEIPT_IDB_KEY, snapshot);
+                    if (localStorage.getItem('receiptImagesData') !== null) localStorage.removeItem('receiptImagesData');
+                    receiptStoreWarned = false;
+                } catch (e) {
+                    console.error('Failed to save receipt pictures:', e);
+                    if (!receiptStoreWarned) {
+                        receiptStoreWarned = true;
+                        showDialog('Receipt Pictures Not Saved',
+                            "The phone couldn't save the receipt pictures (" + (e && (e.name || e.message)) + ").\n\n" +
+                            "They're still on screen. Keep the app open and free up some phone storage, then add or edit a receipt to save again.");
+                    }
+                }
+            });
+            return receiptSaveChain;
+        }
+
+        // Reads the pictures from IndexedDB and shows them (after the form has been restored)
+        async function loadReceiptStore() {
+            const stored = await idbGet(RECEIPT_IDB_KEY);
+            if (stored && typeof stored === 'object') {
+                receiptImages = Object.assign({}, receiptImages, stored);
+            }
+            if (localStorage.getItem('receiptImagesData') !== null) saveReceiptStore();   // move old copy over
+            renderReceiptPreviews();
+        }
+
+        function renderReceiptPreviews() {
+            Object.keys(receiptImages).forEach(expenseId => {
+                const preview = document.getElementById(`preview-${expenseId}`);
+                const imageData = receiptImages[expenseId];
+                if (!preview || !imageData) return;
+                preview.innerHTML = `<img src="${imageData}" alt="Receipt" style="cursor: pointer;">`;
+                preview.querySelector('img').addEventListener('click', e => showReceiptModal(imageData, e));
+                const editBtn = document.getElementById(`edit-btn-${expenseId}`);
+                const deleteBtn = document.getElementById(`delete-btn-${expenseId}`);
+                if (editBtn) editBtn.style.display = 'inline-block';
+                if (deleteBtn) deleteBtn.style.display = 'inline-block';
+            });
+        }
+
         function saveData() {
             try {
                 const data = {
@@ -1527,15 +1589,8 @@
                 console.error('Failed to save form data:', e);
             }
 
-            // Save receiptImages separately so a photo quota failure never corrupts form data
-            try {
-                localStorage.setItem('receiptImagesData', JSON.stringify(receiptImages));
-            } catch(e) {
-                if (e.name === 'QuotaExceededError') {
-                    setBackupStatus('warn', '⚠ Storage full — some photos may not persist. Tap Advanced → Push to GitHub.');
-                }
-                console.error('Failed to save receipt images:', e);
-            }
+            // Receipt pictures live in the phone's large app storage (IndexedDB), not the small 5 MB one
+            saveReceiptStore();
 
             scheduleBackupWrite();
         }
@@ -1652,7 +1707,8 @@
                         }
                     });
 
-                    // Restore receipt image previews
+                    // Restore receipt image previews (the pictures kept in IndexedDB follow right after)
+                    loadReceiptStore();
                     Object.keys(receiptImages).forEach(expenseId => {
                         const preview = document.getElementById(`preview-${expenseId}`);
                         if (preview && receiptImages[expenseId]) {
@@ -3683,6 +3739,7 @@
                 // Clear saved data from localStorage (but keep technician name and mileage rate)
                 localStorage.removeItem('expenseReportData');
                 localStorage.removeItem('receiptImagesData');
+                saveReceiptStore();   // receiptImages is empty now
 
                 // Re-save the cleared form so the kept report number survives a reload
                 if (document.getElementById('reportNumber').value) saveData();
@@ -3792,14 +3849,15 @@
 
         // ── Build / apply data object ──────────────────────────────────────────────
 
-        function buildBackupObject() {
+        function buildBackupObject(withoutPictures) {
             return {
                 backupVersion: '3.1',
                 backupDate: new Date().toISOString(),
                 technicianName:    localStorage.getItem('technicianName')    || '',
                 mileageRate:       localStorage.getItem('mileageRate')       || '0.725',
                 expenseReportData: localStorage.getItem('expenseReportData') || null,
-                receiptImagesData: localStorage.getItem('receiptImagesData') || null,
+                // Pictures: inside a backup file; in the cloud each picture is a file of its own
+                receiptImagesData: withoutPictures ? null : JSON.stringify(receiptImages),
                 customerDB:        localStorage.getItem('customerDB')        || '{}',
                 submittedReports:  submittedReports   // metadata only — no PDFs/photos
             };
@@ -3811,7 +3869,7 @@
                 if (data.mileageRate)    localStorage.setItem('mileageRate',    data.mileageRate);
 
                 // Only overwrite expenseReportData if local has no receipt images
-                const localReceipts = JSON.parse(localStorage.getItem('receiptImagesData') || '{}');
+                const localReceipts = Object.assign({}, receiptImages);
                 const hasLocalPhotos = Object.keys(localReceipts).length > 0;
                 if (data.expenseReportData && !hasLocalPhotos) {
                     localStorage.setItem('expenseReportData', data.expenseReportData);
@@ -3819,12 +3877,10 @@
 
                 // Merge receipt images: remote fills gaps, local keys always win
                 try {
-                    const remote = data.receiptImagesData ? JSON.parse(data.receiptImagesData) : {};
-                    const merged = Object.assign({}, remote, localReceipts);
-                    localStorage.setItem('receiptImagesData', JSON.stringify(merged));
-                } catch(e) {
-                    if (data.receiptImagesData) localStorage.setItem('receiptImagesData', data.receiptImagesData);
-                }
+                    const remote = Object.assign({}, data.receiptImagesData ? JSON.parse(data.receiptImagesData) : {}, data.receiptFiles || {});
+                    receiptImages = Object.assign({}, remote, localReceipts);
+                    saveReceiptStore();
+                } catch(e) { console.warn('Receipt merge failed:', e); }
 
                 if (data.customerDB) localStorage.setItem('customerDB', data.customerDB);
 
@@ -3865,14 +3921,28 @@
             return res.json();
         }
 
+        function gistReceiptName(id) { return 'receipt-' + String(id).replace(/[^A-Za-z0-9_.-]/g, '_') + '.txt'; }
+
         async function pushToGist() {
             if (gistIsSyncing) return;
             gistIsSyncing = true;
             const cfg = getGistCfg();
             setBackupStatus('syncing', '☁ Syncing...');
             try {
-                const content = JSON.stringify(buildBackupObject(), null, 2);
+                const content = JSON.stringify(buildBackupObject(true), null, 2);
                 const filePayload = { files: { [GIST_FILE]: { content } } };
+                // Each receipt picture is a cloud file of its own, sent only when new or changed,
+                // so the backup never hits the cloud's size limit for one file
+                const sent = cfg.gistId ? JSON.parse(localStorage.getItem('gistReceiptSent') || '{}') : {};
+                const nowSent = {};
+                Object.keys(receiptImages).forEach(id => {
+                    const url = receiptImages[id];
+                    if (!url) return;
+                    const sig = url.length + ':' + url.slice(-24);
+                    nowSent[id] = sig;
+                    if (sent[id] !== sig) filePayload.files[gistReceiptName(id)] = { content: url };
+                });
+                Object.keys(sent).forEach(id => { if (!nowSent[id]) filePayload.files[gistReceiptName(id)] = null; });
                 if (cfg.gistId) {
                     await gistFetch('PATCH', '/' + cfg.gistId, filePayload);
                 } else {
@@ -3885,6 +3955,7 @@
                     localStorage.setItem('gistId', result.id);
                     updateGistIdDisplay(result.id);
                 }
+                localStorage.setItem('gistReceiptSent', JSON.stringify(nowSent));
                 const t = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                 setBackupStatus('ok', '☁ Synced at ' + t);
                 localStorage.setItem('gistLastSync', Date.now().toString());
@@ -3910,7 +3981,18 @@
                     : raw.content;
                 const data = JSON.parse(text);
                 if (!data.backupVersion || !data.submittedReports) throw new Error('Invalid backup data');
+                // Receipt pictures kept as files of their own
+                data.receiptFiles = {};
+                for (const [name, f] of Object.entries(result.files || {})) {
+                    const m = /^receipt-(.+)\.txt$/.exec(name);
+                    if (!m || !f) continue;
+                    data.receiptFiles[m[1]] = f.truncated ? await fetch(f.raw_url).then(r => r.text()) : f.content;
+                }
                 applyBackupData(data);
+                // Remember which pictures the cloud has now, so later backups send only changes
+                const have = {};
+                Object.keys(data.receiptFiles).forEach(id => { const u = data.receiptFiles[id] || ''; have[id] = u.length + ':' + u.slice(-24); });
+                localStorage.setItem('gistReceiptSent', JSON.stringify(have));
                 const t = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                 setBackupStatus('ok', '☁ Synced at ' + t);
                 localStorage.setItem('gistLastSync', Date.now().toString());
