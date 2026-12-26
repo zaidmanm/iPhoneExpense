@@ -3254,6 +3254,22 @@
             ctx.closePath();
             ctx.stroke();
             
+            // Middle handles: drag one to move that whole line (both its corners) without tilting it
+            for (let k = 0; k < 4; k++) {
+                const a = corners[k], b = corners[(k + 1) % 4];
+                const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+                ctx.save();
+                ctx.translate(mx, my);
+                ctx.rotate(Math.atan2(b.y - a.y, b.x - a.x));
+                ctx.fillStyle = 'rgba(0, 255, 0, 0.4)';
+                scanRoundRect(ctx, -34, -18, 68, 36, 18); ctx.fill();
+                ctx.fillStyle = '#00ff00';
+                scanRoundRect(ctx, -26, -11, 52, 22, 11); ctx.fill();
+                ctx.fillStyle = '#ffffff';
+                scanRoundRect(ctx, -18, -4, 36, 8, 4); ctx.fill();
+                ctx.restore();
+            }
+
             // Draw LARGE corner circles for mobile
             for (let i = 0; i < 4; i++) {
                 const corner = corners[i];
@@ -3291,15 +3307,7 @@
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
             
-            // Find closest corner with larger hit area
-            let minDist = Infinity;
-            corners.forEach((corner, index) => {
-                const dist = Math.sqrt((x - corner.x) ** 2 + (y - corner.y) ** 2);
-                if (dist < 50 && dist < minDist) {
-                    minDist = dist;
-                    selectedCorner = index;
-                }
-            });
+            scanPickHandle(x, y, 50);
         }
 
         function handleTouchStart(e) {
@@ -3310,15 +3318,7 @@
             const x = touch.clientX - rect.left;
             const y = touch.clientY - rect.top;
             
-            // Find closest corner with larger hit area for touch
-            let minDist = Infinity;
-            corners.forEach((corner, index) => {
-                const dist = Math.sqrt((x - corner.x) ** 2 + (y - corner.y) ** 2);
-                if (dist < 60 && dist < minDist) {
-                    minDist = dist;
-                    selectedCorner = index;
-                }
-            });
+            scanPickHandle(x, y, 60);
         }
 
         function dragCorner(e) {
@@ -3329,7 +3329,8 @@
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
             
-            scanMoveCorner(selectedCorner, x, y, canvas);
+            if (selectedCorner >= 4) scanMoveEdge(selectedCorner - 4, x, y, canvas);
+            else scanMoveCorner(selectedCorner, x, y, canvas);
             
             const ctx = canvas.getContext('2d');
             drawCorners(ctx, canvas);
@@ -3345,10 +3346,66 @@
             const x = touch.clientX - rect.left;
             const y = touch.clientY - rect.top;
             
-            scanMoveCorner(selectedCorner, x, y, canvas);
+            if (selectedCorner >= 4) scanMoveEdge(selectedCorner - 4, x, y, canvas);
+            else scanMoveCorner(selectedCorner, x, y, canvas);
             
             const ctx = canvas.getContext('2d');
             drawCorners(ctx, canvas);
+        }
+
+        function scanRoundRect(ctx, x, y, w, h, r) {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.arcTo(x + w, y, x + w, y + h, r);
+            ctx.arcTo(x + w, y + h, x, y + h, r);
+            ctx.arcTo(x, y + h, x, y, r);
+            ctx.arcTo(x, y, x + w, y, r);
+            ctx.closePath();
+        }
+
+        // Picks the handle under the finger: a corner (0-3) first, else a line's middle handle (4-7)
+        let scanDragStart = null;
+        function scanPickHandle(x, y, reach) {
+            selectedCorner = null;
+            let best = reach;
+            corners.forEach((c, i) => {
+                const dist = Math.hypot(x - c.x, y - c.y);
+                if (dist < best) { best = dist; selectedCorner = i; }
+            });
+            if (selectedCorner !== null) return;
+            best = reach;
+            for (let k = 0; k < 4; k++) {
+                const a = corners[k], b = corners[(k + 1) % 4];
+                const dist = Math.hypot(x - (a.x + b.x) / 2, y - (a.y + b.y) / 2);
+                if (dist < best) { best = dist; selectedCorner = 4 + k; }
+            }
+            if (selectedCorner !== null) scanDragStart = { x, y, corners: corners.map(c => ({ x: c.x, y: c.y })) };
+        }
+
+        // Moves line k (corners k and k+1) straight in or out, keeping its angle
+        function scanMoveEdge(k, x, y, canvas) {
+            if (!scanDragStart) return;
+            const start = scanDragStart.corners;
+            const i = k, j = (k + 1) % 4;
+            const ex = start[j].x - start[i].x, ey = start[j].y - start[i].y;
+            const len = Math.hypot(ex, ey) || 1;
+            const nx = -ey / len, ny = ex / len;                  // across the line
+            let t = (x - scanDragStart.x) * nx + (y - scanDragStart.y) * ny;
+            // Keep both corners on the picture
+            for (const c of [start[i], start[j]]) {
+                const lim = (v, n, max) => {
+                    if (Math.abs(n) < 1e-6) return;
+                    const t0 = (0 - v) / n, t1 = (max - v) / n;
+                    t = Math.max(Math.min(t0, t1), Math.min(Math.max(t0, t1), t));
+                };
+                lim(c.x, nx, canvas.width);
+                lim(c.y, ny, canvas.height);
+            }
+            // Keep at least a small gap to the opposite line
+            const o = start[(k + 2) % 4], gap = (o.x - start[i].x) * nx + (o.y - start[i].y) * ny, MIN = 40;
+            if (gap > 0) t = Math.min(t, gap - MIN); else t = Math.max(t, gap + MIN);
+            corners[i] = { x: start[i].x + t * nx, y: start[i].y + t * ny };
+            corners[j] = { x: start[j].x + t * nx, y: start[j].y + t * ny };
         }
 
         // Moves one corner. For a screenshot the box stays a rectangle (its neighbours follow).
@@ -3367,6 +3424,7 @@
 
         function stopDraggingCorner() {
             selectedCorner = null;
+            scanDragStart = null;
         }
 
         function applyPerspectiveCorrection() {
