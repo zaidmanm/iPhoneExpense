@@ -2518,55 +2518,23 @@
             let H = Math.round(W * hSrc / wSrc);
             if (H > 2800) { W = Math.round(W * 2800 / H); H = 2800; }
 
-            // Take a little extra around the corners, so printing that runs past a corner line is never cut
-            const padX = Math.round(W * 0.05), padY = Math.round(Math.min(H * 0.02, W * 0.05));
-            const iw = W, ih = H;
-            W = iw + 2 * padX; H = ih + 2 * padY;
+            // The 4 corners are final: the picture is stretched exactly to them, with no extra
+            // straightening, bending, turning or trimming afterwards (only the gray clean-up below)
             const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
-            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [padX, padY, padX + iw, padY, padX + iw, padY + ih, padX, padY + ih]);
+            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
             const M = cv.getPerspectiveTransform(srcTri, dstTri);
-            const warped = new cv.Mat(), gray = new cv.Mat(), bg = new cv.Mat(), norm = new cv.Mat(), bin = new cv.Mat(), out = new cv.Mat();
+            const warped = new cv.Mat(), gray = new cv.Mat(), bg = new cv.Mat(), norm = new cv.Mat(), out = new cv.Mat();
             try {
                 cv.warpPerspective(src, warped, M, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
                 cv.cvtColor(warped, gray, cv.COLOR_RGBA2GRAY);
+                // Even out shadows: estimate the paper brightness without the text, then divide it out
                 const k = Math.max(9, Math.round(W / 50)) | 1;
                 const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k));
-                const block = Math.max(15, Math.round(W / 30)) | 1;
-                const prepare = () => {
-                    // Even out shadows: estimate the paper brightness without the text, then divide it out
-                    cv.dilate(gray, bg, kernel);
-                    cv.medianBlur(bg, bg, 21);
-                    cv.divide(gray, bg, norm, 255);
-                    // Black-and-white copy, only used to find the text lines and the paper edges
-                    cv.adaptiveThreshold(norm, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, block, 12);
-                };
-                prepare();
-                // Go by the printed lines: bend the scan so every line is level and the left text edge
-                // runs straight down (twice, the second pass picks up what's left)
-                let bent = false;
-                for (let pass = 0; pass < 2; pass++) {
-                    const maps = scanDewarpMaps(scanTextLines(bin), W, H);
-                    if (!maps) break;
-                    const fixed = new cv.Mat();
-                    cv.remap(gray, fixed, maps.mapX, maps.mapY, cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-                    maps.mapX.delete(); maps.mapY.delete();
-                    fixed.copyTo(gray); fixed.delete();
-                    prepare();
-                    bent = true;
-                }
-                if (!bent) {
-                    // Too few lines to follow: just turn the whole scan so the text rows are level
-                    const tilt = scanTextAngle(gray);
-                    if (Math.abs(tilt) >= 0.3) {
-                        const R = cv.getRotationMatrix2D(new cv.Point(W / 2, H / 2), tilt, 1);
-                        const turned = new cv.Mat();
-                        cv.warpAffine(gray, turned, R, new cv.Size(W, H), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
-                        turned.copyTo(gray); turned.delete(); R.delete();
-                        prepare();
-                    }
-                }
+                cv.dilate(gray, bg, kernel);
                 kernel.delete();
-                // The picture we keep: smooth grayscale, paper pure white, text solid dark, edges of letters soft
+                cv.medianBlur(bg, bg, 21);
+                cv.divide(gray, bg, norm, 255);
+                // Smooth grayscale: paper pure white, text solid dark, edges of letters soft
                 cv.medianBlur(norm, norm, 3);                        // removes single-pixel specks
                 const hi = 228, lo = 110;                           // lighter than hi -> white, darker than lo -> black
                 const alpha = 255 / (hi - lo);
@@ -2574,28 +2542,6 @@
             } finally {
                 srcTri.delete(); dstTri.delete(); M.delete(); warped.delete(); gray.delete(); bg.delete(); norm.delete();
             }
-            // Trim to the printed text and paint torn edges, folds and specks white
-            try {
-                const box = scanTextBox(bin, out, [padX, W - padX]);
-                const f = Math.max(6, Math.round(W / 60));
-                if (!box) cv.rectangle(out, new cv.Point(0, 0), new cv.Point(W - 1, H - 1), new cv.Scalar(255), f);
-                bin.delete();
-                if (box) {
-                    const roi = out.roi(box), trimmed = roi.clone();
-                    roi.delete(); out.delete();
-                    // Everything outside the printed area is blank margin: make it pure white
-                    // (clears paper edges, torn tips and any table showing at the sides)
-                    const m = Math.round(W * 0.012), t = box.tight;
-                    const ix0 = Math.max(0, t.x0 - box.x - m), iy0 = Math.max(0, t.y0 - box.y - m);
-                    const ix1 = Math.min(trimmed.cols, t.x1 - box.x + m), iy1 = Math.min(trimmed.rows, t.y1 - box.y + m);
-                    const white = new cv.Scalar(255);
-                    if (ix0 > 0) cv.rectangle(trimmed, new cv.Point(0, 0), new cv.Point(ix0 - 1, trimmed.rows - 1), white, -1);
-                    if (iy0 > 0) cv.rectangle(trimmed, new cv.Point(0, 0), new cv.Point(trimmed.cols - 1, iy0 - 1), white, -1);
-                    if (ix1 < trimmed.cols) cv.rectangle(trimmed, new cv.Point(ix1, 0), new cv.Point(trimmed.cols - 1, trimmed.rows - 1), white, -1);
-                    if (iy1 < trimmed.rows) cv.rectangle(trimmed, new cv.Point(0, iy1), new cv.Point(trimmed.cols - 1, trimmed.rows - 1), white, -1);
-                    return trimmed;
-                }
-            } catch (e) { console.warn('Trim failed:', e); }
             return out;
         }
 
