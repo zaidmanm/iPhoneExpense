@@ -2560,8 +2560,23 @@
             } finally { small.delete(); gray.delete(); hi.delete(); lo.delete(); k.delete(); }
         }
         // Photos of paper score about 0.06-0.13, app screenshots with a photo in them 0.4-0.47, plain screenshots 0.7
+        // A receipt the app already scanned (gray, white paper) is never a screenshot
         function scanIsScreenImage(src) {
-            try { return scanFlatShare(src) > 0.5; } catch (e) { console.warn('Screenshot check failed:', e); return false; }
+            try { return !scanIsGrayImage(src) && scanFlatShare(src) > 0.5; } catch (e) { console.warn('Screenshot check failed:', e); return false; }
+        }
+
+        // True when the picture has no colour (every pixel's red, green and blue nearly equal)
+        function scanIsGrayImage(src) {
+            const d = src.data, ch = src.channels(), n = src.rows * src.cols;
+            if (ch < 3) return true;
+            const step = Math.max(1, Math.floor(n / 20000));
+            let colored = 0, seen = 0;
+            for (let i = 0; i < n; i += step) {
+                const o = i * ch, r = d[o], g = d[o + 1], b = d[o + 2];
+                if (Math.abs(r - g) > 8 || Math.abs(g - b) > 8 || Math.abs(r - b) > 8) colored++;
+                seen++;
+            }
+            return colored / seen < 0.003;
         }
 
         // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
@@ -3257,16 +3272,15 @@
             // Middle handles: drag one to move that whole line (both its corners) without tilting it
             for (let k = 0; k < 4; k++) {
                 const a = corners[k], b = corners[(k + 1) % 4];
+                if (!scanEdgeHandleShown(a, b)) continue;           // line too short: corners only
                 const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
                 ctx.save();
                 ctx.translate(mx, my);
                 ctx.rotate(Math.atan2(b.y - a.y, b.x - a.x));
-                ctx.fillStyle = 'rgba(0, 255, 0, 0.4)';
-                scanRoundRect(ctx, -34, -18, 68, 36, 18); ctx.fill();
                 ctx.fillStyle = '#00ff00';
-                scanRoundRect(ctx, -26, -11, 52, 22, 11); ctx.fill();
+                scanRoundRect(ctx, -18, -7, 36, 14, 7); ctx.fill();
                 ctx.fillStyle = '#ffffff';
-                scanRoundRect(ctx, -18, -4, 36, 8, 4); ctx.fill();
+                scanRoundRect(ctx, -11, -2, 22, 4, 2); ctx.fill();
                 ctx.restore();
             }
 
@@ -3277,24 +3291,24 @@
                 // Large outer glow
                 ctx.fillStyle = 'rgba(0, 255, 0, 0.4)';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 36, 0, 2 * Math.PI);
+                ctx.arc(corner.x, corner.y, 22, 0, 2 * Math.PI);
                 ctx.fill();
                 
                 // Main bright green circle
                 ctx.fillStyle = '#00ff00';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 24, 0, 2 * Math.PI);
+                ctx.arc(corner.x, corner.y, 15, 0, 2 * Math.PI);
                 ctx.fill();
                 
                 // White inner circle
                 ctx.fillStyle = '#ffffff';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 18, 0, 2 * Math.PI);
+                ctx.arc(corner.x, corner.y, 11, 0, 2 * Math.PI);
                 ctx.fill();
                 
                 // Black number
                 ctx.fillStyle = '#000000';
-                ctx.font = 'bold 16px Arial';
+                ctx.font = 'bold 12px Arial';
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 ctx.fillText((i + 1).toString(), corner.x, corner.y);
@@ -3307,7 +3321,7 @@
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
             
-            scanPickHandle(x, y, 50);
+            scanPickHandle(x, y, 40);
         }
 
         function handleTouchStart(e) {
@@ -3318,7 +3332,7 @@
             const x = touch.clientX - rect.left;
             const y = touch.clientY - rect.top;
             
-            scanPickHandle(x, y, 60);
+            scanPickHandle(x, y, 48);
         }
 
         function dragCorner(e) {
@@ -3365,21 +3379,25 @@
 
         // Picks the handle under the finger: a corner (0-3) first, else a line's middle handle (4-7)
         let scanDragStart = null;
+        // A middle handle shows only when its line is long enough to keep it clear of the corners
+        function scanEdgeHandleShown(a, b) { return Math.hypot(b.x - a.x, b.y - a.y) >= 110; }
+
         function scanPickHandle(x, y, reach) {
+            // Whichever handle is nearest to the finger wins, so a corner and a middle handle never fight
             selectedCorner = null;
             let best = reach;
             corners.forEach((c, i) => {
                 const dist = Math.hypot(x - c.x, y - c.y);
                 if (dist < best) { best = dist; selectedCorner = i; }
             });
-            if (selectedCorner !== null) return;
-            best = reach;
             for (let k = 0; k < 4; k++) {
                 const a = corners[k], b = corners[(k + 1) % 4];
+                if (!scanEdgeHandleShown(a, b)) continue;
                 const dist = Math.hypot(x - (a.x + b.x) / 2, y - (a.y + b.y) / 2);
                 if (dist < best) { best = dist; selectedCorner = 4 + k; }
             }
-            if (selectedCorner !== null) scanDragStart = { x, y, corners: corners.map(c => ({ x: c.x, y: c.y })) };
+            if (selectedCorner !== null && selectedCorner >= 4)
+                scanDragStart = { x, y, corners: corners.map(c => ({ x: c.x, y: c.y })) };
         }
 
         // Moves line k (corners k and k+1) straight in or out, keeping its angle
