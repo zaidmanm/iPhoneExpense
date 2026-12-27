@@ -2686,10 +2686,11 @@
             const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
             // English, Spanish and Hebrew words (לתשלום = to pay, סה"כ / סך הכל = total)
             const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid|importe|a\s*pagar|לתשלום|סה["״']?כ|סך\s*הכ[לו])/i;
-            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t|base\s*imponible)/i;
+            // Before-VAT lines count as the subtotal (חייב במע"מ / לפני מע"מ / ללא מע"מ = before VAT)
+            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t|base\s*imponible|חייב\s*ב?מע|לפני\s*מע|ללא\s*מע)/i;
             const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b|\biva\b|impuesto|מע["״']?מ/i;
-            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b|cambio|descuento|propina|entregado|efectivo|עודף|הנחה)/i;
-            const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due|total\s*a\s*pagar|importe\s*total)/i;
+            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b|cambio|descuento|propina|entregado|efectivo|עודף|הנחה|פריטים)/i;
+            const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due|total\s*a\s*pagar|importe\s*total|לתשלום)/i;
             const parts = { total: null, totalScore: -1, subtotal: null, tax: null, amounts: [] };
             lines.forEach((l, i) => {
                 let nums = amountsIn(l);
