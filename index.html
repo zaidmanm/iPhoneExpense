@@ -632,6 +632,10 @@
 
         /* ── Custom Dialog ────────────────────────────── */
         .amount-from-scan { background: #fff7e0 !important; border-color: var(--amber) !important; }
+        .amount-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+        .amount-label label { margin-bottom: 0; }
+        .expense-currency { width: auto; padding: 1px 4px; font-size: 12px; font-weight: 600; height: auto;
+            border: 1px solid var(--border); border-radius: 6px; background: var(--surface-3); color: var(--ink); }
         .amount-row { display: flex; gap: 6px; align-items: stretch; }
         .amount-row .expense-amount { flex: 1; min-width: 0; }
         /* "Read" rereads the amount from the receipt; shown only when the expense has a picture */
@@ -1492,7 +1496,8 @@
                         date: entry.querySelector('.expense-date').value,
                         category: entry.querySelector('.expense-category').value,
                         description: entry.querySelector('.expense-description').value,
-                        amount: entry.querySelector('.expense-amount').value
+                        amount: entry.querySelector('.expense-amount').value,
+                        currency: expenseCurrency(entry)
                     });
                 });
 
@@ -1616,6 +1621,7 @@
                             if (expense.category) entry.querySelector('.expense-category').value = expense.category;
                             if (expense.description) entry.querySelector('.expense-description').value = expense.description;
                             if (expense.amount) entry.querySelector('.expense-amount').value = expense.amount;
+                            if (expense.currency && CURRENCIES[expense.currency]) entry.querySelector('.expense-currency').value = expense.currency;
                         }
                     });
 
@@ -1765,7 +1771,10 @@
                             <input type="text" class="expense-description" placeholder="Brief description">
                         </div>
                         <div class="form-group">
-                            <label>Amount ($)</label>
+                            <div class="amount-label">
+                                <label>Amount</label>
+                                <select class="expense-currency" aria-label="Currency" onchange="calculateTotal(); saveData()">${currencyOptions()}</select>
+                            </div>
                             <div class="amount-row">
                                 <input type="number" class="expense-amount" placeholder="0.00" step="0.01" min="0" oninput="calculateTotal()">
                                 <button type="button" class="read-amount-btn" title="Read the amount from the receipt again" aria-label="Read amount" onclick="scanRereadAmount(${expenseId}, this)">🔍</button>
@@ -2707,7 +2716,14 @@
                 if (total === null) { scanAmountNote(entry, "Couldn't read the amount. Please type it."); return; }
                 const v = total.toFixed(2);
                 const current = parseFloat(input.value) || 0;
+                // A currency mark on the receipt (₪, שקל, GH₵, €, £) sets the currency
+                // when it is still the starting $; a currency he picked himself stays
+                const curSel = entry.querySelector('.expense-currency');
+                const seen = currencyFromText(texts.join('\n'));
+                const cur = (seen && curSel && curSel.value === 'USD') ? seen : expenseCurrency(entry);
+                const shown = money(cur, total);
                 const fill = () => {
+                    if (curSel) curSel.value = cur;
                     input.value = v;
                     input.classList.add('amount-from-scan');
                     input.addEventListener('input', () => {
@@ -2716,13 +2732,13 @@
                     }, { once: true });
                     calculateTotal();
                     saveData();
-                    scanAmountNote(entry, `Read $${v} from the receipt. Please check it.`);
+                    scanAmountNote(entry, `Read ${shown} from the receipt. Please check it.`);
                 };
                 if (!current) fill();
-                else if (Math.abs(current - total) < 0.005) scanAmountNote(entry, 'Amount matches the receipt.');
+                else if (Math.abs(current - total) < 0.005) { if (curSel && curSel.value !== cur) fill(); else scanAmountNote(entry, 'Amount matches the receipt.'); }
                 else showConfirm('Use Receipt Amount?',
-                    `The receipt shows $${v}.\n\nReplace the $${current.toFixed(2)} you typed?`,
-                    fill, () => scanAmountNote(entry, `Receipt shows $${v}. Kept your amount.`));
+                    `The receipt shows ${shown}.\n\nReplace the ${money(expenseCurrency(entry), current)} you typed?`,
+                    fill, () => scanAmountNote(entry, `Receipt shows ${shown}. Kept your amount.`));
             } catch (e) {
                 console.warn('Amount reading failed:', e);
                 scanAmountNote(entry, `Couldn't read the amount (${e.message || 'error'}). Please type it.`);
@@ -3340,6 +3356,46 @@
             document.getElementById('cropActions').style.display = 'flex';
         }
 
+        // ── Currencies: shown with each expense, never converted (the card's dollar amount can differ) ──
+        const CURRENCIES = {
+            USD: { sym: '$',   name: 'US dollar' },
+            ILS: { sym: '₪',   name: 'Israeli shekel' },
+            GHS: { sym: 'GH₵', name: 'Ghana cedi' },
+            EUR: { sym: '€',   name: 'Euro' },
+            GBP: { sym: '£',   name: 'British pound' },
+            MXN: { sym: 'MX$', name: 'Mexican peso' },
+            CAD: { sym: 'CA$', name: 'Canadian dollar' }
+        };
+        function currencyOptions() {
+            return Object.keys(CURRENCIES).map(c => `<option value="${c}">${CURRENCIES[c].sym} ${c}</option>`).join('');
+        }
+        function expenseCurrency(entry) {
+            const sel = entry && entry.querySelector('.expense-currency');
+            return (sel && CURRENCIES[sel.value]) ? sel.value : 'USD';
+        }
+        // Money as text: on screen with the symbol (₪32.00); in the PDF with the code (ILS 32.00),
+        // since the PDF's built-in font has no ₪ or ₵ sign. Dollars stay $32.00 in both.
+        function money(code, n, forPdf) {
+            const v = (Number(n) || 0).toFixed(2);
+            if (code === 'USD' || !CURRENCIES[code]) return `$${v}`;
+            return forPdf ? `${code} ${v}` : `${CURRENCIES[code].sym}${v}`;
+        }
+        // Totals per currency, dollars first: "$412.00 + ₪64.00"
+        function currencySums(sums, forPdf, joiner) {
+            const parts = Object.keys(CURRENCIES).filter(c => c === 'USD' ? (sums.USD || !Object.keys(sums).some(k => k !== 'USD' && sums[k])) : sums[c])
+                .map(c => money(c, sums[c] || 0, forPdf));
+            return parts.join(joiner || ' + ');
+        }
+        // Currency marks printed on a receipt
+        function currencyFromText(text) {
+            const t = text || '';
+            if (/₪|ש["״']?ח|שקל|\bNIS\b|\bILS\b/i.test(t)) return 'ILS';
+            if (/GH\s?₵|₵|\bGHS\b|\bcedis?\b/i.test(t)) return 'GHS';
+            if (/€|\bEUR\b/i.test(t)) return 'EUR';
+            if (/£|\bGBP\b/i.test(t)) return 'GBP';
+            return null;
+        }
+
         function calculateTotal() {
             let total = 0;
 
@@ -3349,13 +3405,16 @@
                 total += parseFloat(mileageTotal.replace('$', '')) || 0;
             }
 
-            // Add other expenses
-            const amounts = document.querySelectorAll('.expense-amount');
-            amounts.forEach(input => {
-                total += parseFloat(input.value) || 0;
+            // Add other expenses, each currency on its own (never converted)
+            const sums = { USD: total };
+            document.querySelectorAll('.expense-entry').forEach(entry => {
+                const v = parseFloat(entry.querySelector('.expense-amount').value) || 0;
+                if (!v) return;
+                const c = expenseCurrency(entry);
+                sums[c] = (sums[c] || 0) + v;
             });
 
-            document.getElementById('totalAmount').textContent = `$${total.toFixed(2)}`;
+            document.getElementById('totalAmount').textContent = currencySums(sums, false);
         }
 
         function clearForm() {
@@ -3914,7 +3973,8 @@
                     date: entry.querySelector('.expense-date').value,
                     category: entry.querySelector('.expense-category').value,
                     description: entry.querySelector('.expense-description').value,
-                    amount: entry.querySelector('.expense-amount').value
+                    amount: entry.querySelector('.expense-amount').value,
+                    currency: expenseCurrency(entry)
                 });
             });
             return data;
@@ -5137,7 +5197,8 @@
                 const desc     = entry.querySelector('.expense-description').value;
                 const amount   = parseFloat(entry.querySelector('.expense-amount').value) || 0;
                 const eid      = entry.id.replace('expense-', '');
-                if (amount > 0 || desc) rawExpenses.push({ date, category, desc, amount, eid });
+                const currency = expenseCurrency(entry);
+                if (amount > 0 || desc) rawExpenses.push({ date, category, desc, amount, eid, currency });
             });
 
             // Sort by category then date — must match UI sort order
@@ -5156,21 +5217,21 @@
                 let seq = 0, i = 0;
                 while (i < rawExpenses.length) {
                     const cat = rawExpenses[i].category;
-                    let catTotal = 0;
+                    const catTotal = {};
                     while (i < rawExpenses.length && rawExpenses[i].category === cat) {
                         seq++;
-                        catTotal += rawExpenses[i].amount;
+                        catTotal[rawExpenses[i].currency] = (catTotal[rawExpenses[i].currency] || 0) + rawExpenses[i].amount;
                         expenseBody.push([
                             seq,
                             (function(ds){ if(!ds) return '—'; const p=String(ds).split('-'); return p.length===3 ? new Date(p[0], p[1]-1, p[2]).toLocaleDateString() : new Date(ds).toLocaleDateString(); })(rawExpenses[i].date),
                             rawExpenses[i].category,
                             rawExpenses[i].desc || '—',
-                            `$${rawExpenses[i].amount.toFixed(2)}`
+                            money(rawExpenses[i].currency, rawExpenses[i].amount, true)
                         ]);
                         i++;
                     }
                     subtotalRows.add(expenseBody.length); // next row = subtotal
-                    expenseBody.push(['', '', '', `${cat} Subtotal`, `$${catTotal.toFixed(2)}`]);
+                    expenseBody.push(['', '', '', `${cat} Subtotal`, currencySums(catTotal, true, '\n')]);
                 }
 
                 doc.setFontSize(11);
@@ -5242,7 +5303,10 @@
             }
 
             // Total — no forced page break, always follows table directly
-            const totalAmount = document.getElementById('totalAmount').textContent;
+            // (each currency totalled on its own, never converted)
+            const pdfSums = { USD: mileageTotal };
+            rawExpenses.forEach(e => { pdfSums[e.currency] = (pdfSums[e.currency] || 0) + e.amount; });
+            const totalAmount = currencySums(pdfSums, true);
             
             // Only start new page if really no room at all
             if (yPos + 12 > BOTTOM) {
@@ -5303,7 +5367,7 @@
                         const expenseEntry = document.getElementById(`expense-${expenseId}`);
                         if (expenseEntry) {
                             const category = expenseEntry.querySelector('.expense-category').value;
-                            const amount = expenseEntry.querySelector('.expense-amount').value;
+                            const amount = money(expenseCurrency(expenseEntry), expenseEntry.querySelector('.expense-amount').value, true);
                             const seqNum = expenseSeqMap[expenseId] || '?';
                             
                             // Check if we need a new row or page
@@ -5323,7 +5387,7 @@
                             // Add label
                             doc.setFontSize(9);
                             doc.setFont(undefined, 'normal');
-                            doc.text(`#${seqNum} - ${category} - $${amount}`, xPos, yPos);
+                            doc.text(`#${seqNum} - ${category} - ${amount}`, xPos, yPos);
                             
                             // Add image with proper aspect ratio
                             try {
@@ -5539,6 +5603,7 @@
                             if (expense.category) entry.querySelector('.expense-category').value = expense.category;
                             if (expense.description) entry.querySelector('.expense-description').value = expense.description;
                             if (expense.amount) entry.querySelector('.expense-amount').value = expense.amount;
+                            if (expense.currency && CURRENCIES[expense.currency]) entry.querySelector('.expense-currency').value = expense.currency;
                         }
                     });
 
