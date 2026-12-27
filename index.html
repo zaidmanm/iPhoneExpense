@@ -689,7 +689,7 @@
         .amount-row { display: flex; gap: 6px; align-items: stretch; }
         .amount-row .expense-amount { flex: 1; min-width: 0; }
         /* "Read" rereads the amount from the receipt; shown only when the expense has a picture */
-        .read-amount-btn { display: none; flex: 0 0 auto; padding: 0 10px; font-size: 13px; font-weight: 600;
+        .read-amount-btn { display: none; flex: 0 0 auto; width: 40px; padding: 0; justify-content: center; font-size: 16px;
             border: 1px solid var(--amber); background: #fff7e0; color: #7a5200; border-radius: 8px; cursor: pointer; }
         .read-amount-btn:disabled { opacity: 0.5; }
         .expense-entry:has(.receipt-preview img) .read-amount-btn { display: inline-flex; align-items: center; }
@@ -1872,7 +1872,7 @@
                             <label>Amount ($)</label>
                             <div class="amount-row">
                                 <input type="number" class="expense-amount" placeholder="0.00" step="0.01" min="0" oninput="calculateTotal()">
-                                <button type="button" class="read-amount-btn" title="Read the amount from the receipt again" onclick="scanRereadAmount(${expenseId}, this)">🔍 Read</button>
+                                <button type="button" class="read-amount-btn" title="Read the amount from the receipt again" aria-label="Read amount" onclick="scanRereadAmount(${expenseId}, this)">🔍</button>
                             </div>
                         </div>
                     </div>
@@ -2697,16 +2697,26 @@
             // English, Spanish and Hebrew words (לתשלום = to pay, סה"כ / סך הכל = total)
             const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid|importe|a\s*pagar|לתשלום|סה["״']?כ|סך\s*הכ[לו])/i;
             // Before-VAT lines count as the subtotal (חייב במע"מ / לפני מע"מ / ללא מע"מ = before VAT)
-            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t|base\s*imponible|חייב\s*ב?מע|לפני\s*מע|ללא\s*מע)/i;
+            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t|base\s*imponible|חייב|לפני\s*מע|ללא\s*מע)/i;
             const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b|\biva\b|impuesto|מע["״']?מ/i;
             const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b|cambio|descuento|propina|entregado|efectivo|עודף|הנחה|פריטים)/i;
+            // Column headings (price, quantity): a "total" word there heads a column, not the receipt total
+            const HEAD  = /(\bprice\b|\bqty\b|quantity|precio|cantidad|מחיר|כמות)/i;
             const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due|total\s*a\s*pagar|importe\s*total|לתשלום)/i;
             const parts = { total: null, totalScore: -1, subtotal: null, tax: null, amounts: [] };
+            // The text reader sometimes writes Hebrew words backwards (םולשתל for לתשלום),
+            // so each line is also checked with its words turned the right way round
+            const flipWords = l => l.split(/\s+/).map(w => /[\u0590-\u05FF]/.test(w) ? [...w].reverse().join('') : w).join(' ');
             lines.forEach((l, i) => {
                 let nums = amountsIn(l);
+                if (/[\u0590-\u05FF]/.test(l)) l = l + ' | ' + flipWords(l);
                 parts.amounts.push(...nums);
                 const words = TOTAL.test(l) || SUB.test(l) || TAX.test(l);
-                if (!nums.length && words && lines[i + 1]) nums = amountsIn(lines[i + 1]);  // amount on the next line
+                // Amount on the next line, but only a lone amount (not an item row with price and total)
+                if (!nums.length && words && !HEAD.test(l) && lines[i + 1]) {
+                    const next = amountsIn(lines[i + 1]);
+                    if (next.length === 1) nums = next;
+                }
                 if (!nums.length) return;
                 const val = nums[nums.length - 1];
                 if (SUB.test(l)) { parts.subtotal = val; return; }
