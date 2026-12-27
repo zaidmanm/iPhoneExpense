@@ -48,7 +48,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
     <!-- Scanner library (OpenCV.js), kept with the app itself so it loads fast and stays on the phone -->
-    <script async src="lib/opencv-4.5.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
+    <script async src="lib/opencv-4.5.js" onload="window.onOpenCvReady && onOpenCvReady()" onerror="window.onOpenCvError ? onOpenCvError() : (window.openCvFailedEarly = true)"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/litepicker/dist/css/litepicker.css"/>
     <script src="https://cdn.jsdelivr.net/npm/litepicker/dist/litepicker.js"></script>
@@ -1431,6 +1431,7 @@
                 document.head.appendChild(s);
             }, 1000);
         }
+        if (window.openCvFailedEarly) onOpenCvError();   // failed before this code was in place
 
         document.addEventListener('DOMContentLoaded', function() {
             // Initialize with one expense entry
@@ -2746,7 +2747,10 @@
             core:     'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1'
         };
 
-        function scanReady() { return !!(openCvReady && window.cv && cv.Mat); }
+        // Ready as soon as the library itself is running. (Its "loaded" signal can fire before the
+        // app's own code is in place when the library comes straight from the phone's storage,
+        // so the app doesn't depend on that signal.)
+        function scanReady() { return !!(window.cv && cv.Mat); }
 
         function scanWhenReady(fn) {
             // The scanner library (about 8 MB) loads in the background when the app opens.
@@ -2799,7 +2803,7 @@
 
         // Turns a sideways receipt photo upright (saved in place of the photo)
         async function scanAutoOrient(expenseId) {
-            if (!openCvReady || !window.cv || !cv.Mat || !receiptImages[expenseId]) return;
+            if (!scanReady() || !receiptImages[expenseId]) return;
             const img = await scanLoadImage(receiptImages[expenseId]);
             const c = document.createElement('canvas');
             c.width = img.naturalWidth; c.height = img.naturalHeight;
@@ -2845,7 +2849,7 @@
         let scanLastError = '';
         function scanAutoCorners(img, canvas) {
             scanLastError = '';
-            if (!openCvReady || !window.cv || !cv.Mat) return false;
+            if (!scanReady()) return false;
             let src = null;
             try {
                 const t = document.createElement('canvas');
