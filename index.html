@@ -2673,14 +2673,16 @@
 
         // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
         function scanReadParts(text) {
-            const money = /(?:\$\s*)?(\d{1,5}(?:,\d{3})*[.,]\s?\d{2})(?!\d)/g;
+            // An amount: never part of a date or time (27.12.26, 27/12, 06:42) or a percentage
+            const money = /(?:\$\s*)?(?<![\d.,\/:])(\d{1,5}(?:,\d{3})*[.,]\s?\d{2})(?![\d%]|[.,\/:]\d)/g;
             const toNum = s => parseFloat(s.replace(/\s/g, '').replace(/,(\d{3})/g, '$1').replace(',', '.'));
             const amountsIn = l => { const out = []; let m; money.lastIndex = 0; while ((m = money.exec(l))) out.push(toNum(m[1])); return out.filter(n => n > 0 && n < 100000); };
             const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
-            const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid)/i;
+            // English and Hebrew words (לתשלום = to pay, סה"כ / סך הכל = total)
+            const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid|לתשלום|סה["״']?כ|סך\s*הכ[לו])/i;
             const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t)/i;
-            const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b/i;
-            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b)/i;
+            const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b|מע["״']?מ/i;
+            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b|עודף|הנחה)/i;
             const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due)/i;
             const parts = { total: null, totalScore: -1, subtotal: null, tax: null, amounts: [] };
             lines.forEach((l, i) => {
@@ -2691,7 +2693,7 @@
                 if (!nums.length) return;
                 const val = nums[nums.length - 1];
                 if (SUB.test(l)) { parts.subtotal = val; return; }
-                if (TAX.test(l) && !TOTAL.test(l)) { parts.tax = (parts.tax || 0) + val; return; }
+                if (TAX.test(l) && !TOTAL.test(l)) { if (!/כולל/.test(l)) parts.tax = (parts.tax || 0) + val; return; }
                 if (TOTAL.test(l) && !NOT.test(l)) {
                     const score = (STRONG.test(l) ? 2 : 1) + i / 1000;   // later lines win ties
                     if (score > parts.totalScore) { parts.totalScore = score; parts.total = val; }
@@ -2715,9 +2717,16 @@
             for (const s of sums) if (P.some(p => p.amounts.some(a => eq(a, s)))) return s;
             // 4. The total line of the first reading
             if (totals.length) return totals[0];
-            // 5. No total line: the largest amount
+            // 5. No total line: the amount printed most often (a total usually shows up on the
+            //    total line and the payment line); with no repeats, the largest amount
             const all = P.flatMap(p => p.amounts);
-            return all.length ? Math.max(...all) : null;
+            if (!all.length) return null;
+            const perReading = P.map(p => { const c = {}; p.amounts.forEach(a => { const k = a.toFixed(2); c[k] = (c[k] || 0) + 1; }); return c; });
+            const best = {};
+            perReading.forEach(c => Object.keys(c).forEach(k => { best[k] = Math.max(best[k] || 0, c[k]); }));
+            const top = Math.max(...Object.values(best));
+            if (top >= 2) return Math.max(...Object.keys(best).filter(k => best[k] === top).map(Number));
+            return Math.max(...all);
         }
 
         // ── Receipt scanning flow ──────────────────────────────────────────────────
@@ -2729,8 +2738,7 @@
         const SCAN_OCR = {
             script:   'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js',
             worker:   'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js',
-            core:     'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1',
-            lang:     'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int'
+            core:     'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1'
         };
 
         function scanReady() { return !!(openCvReady && window.cv && cv.Mat); }
@@ -2780,7 +2788,7 @@
                 const c = document.createElement('canvas');
                 cv.imshow(c, grayMat);
                 const { data } = await worker.recognize(c);
-                return (data.words || []).filter(w => w.confidence > 60 && /[A-Za-z0-9]{3,}/.test(w.text)).length;
+                return (data.words || []).filter(w => w.confidence > 60 && /[A-Za-z0-9\u0590-\u05FF]{3,}/.test(w.text)).length;
             } catch (e) { return 0; }
         }
 
@@ -2884,8 +2892,9 @@
                     s.onload = resolve;
                     s.onerror = () => reject(new Error('the text reader could not be downloaded'));
                     document.head.appendChild(s);
-                }).then(() => Tesseract.createWorker('eng', 1, {
-                    workerPath: SCAN_OCR.worker, corePath: SCAN_OCR.core, langPath: SCAN_OCR.lang
+                }).then(() => Tesseract.createWorker(['eng', 'heb'], 1, {
+                    // English and Hebrew reading data, kept with the app itself
+                    workerPath: SCAN_OCR.worker, corePath: SCAN_OCR.core, langPath: new URL('lib/tessdata', location.href).href
                 })).catch(e => { scanOcrWorkerPromise = null; throw e; });
             }
             return scanOcrWorkerPromise;
@@ -2974,7 +2983,7 @@
 
         // Words the text reader is sure of (used to tell upright from upside down)
         function scanClearWords(data) {
-            return ((data && data.words) || []).filter(w => w.confidence > 60 && /[A-Za-z0-9]{3,}/.test(w.text)).length;
+            return ((data && data.words) || []).filter(w => w.confidence > 60 && /[A-Za-z0-9\u0590-\u05FF]{3,}/.test(w.text)).length;
         }
 
         function scanTurn180(canvas) {
