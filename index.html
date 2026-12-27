@@ -2548,6 +2548,24 @@
         // For a sideways photo: turn it a quarter so the lines run across, then read a little of the
         // receipt both ways up and keep the way with more readable words.
         // Returns 0, 90, 180 or 270: how far to turn the photo clockwise.
+        // Clear words in the photo as it was taken (upper half of the paper)
+        async function scanReadAsTaken(src, readWords) {
+            const quad = scanFindCorners(src);
+            const q = quad || [{ x: 0, y: 0 }, { x: src.cols, y: 0 }, { x: src.cols, y: src.rows }, { x: 0, y: src.rows }];
+            const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+            const W = 600, H = Math.round(W * Math.max(d(q[0], q[3]), d(q[1], q[2])) / Math.max(1, d(q[0], q[1])));
+            const srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, q.flatMap(p => [p.x, p.y]));
+            const dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, W, 0, W, H, 0, H]);
+            const M = cv.getPerspectiveTransform(srcTri, dstTri), flat = new cv.Mat(), gray = new cv.Mat();
+            try {
+                cv.warpPerspective(src, flat, M, new cv.Size(W, H), cv.INTER_AREA, cv.BORDER_REPLICATE);
+                cv.cvtColor(flat, gray, cv.COLOR_RGBA2GRAY);
+                const r = gray.roi(new cv.Rect(0, 0, W, Math.max(50, Math.round(H * 0.5)))), c = r.clone(); r.delete();
+                const n = await readWords(c); c.delete();
+                return n;
+            } finally { [srcTri, dstTri, M, flat, gray].forEach(m => m.delete()); }
+        }
+
         async function scanUprightTurn(src, readWords) {
             if (scanTextAxis(src) !== 'vertical') return 0;
             const turned = new cv.Mat();
@@ -2570,6 +2588,11 @@
                 [srcTri, dstTri, M, flat, gray, flip].forEach(m => m.delete());
                 const wa = await readWords(a), wb = await readWords(b);
                 a.delete(); b.delete();
+                // Also read the photo as it was taken. Turn only when a turned reading is clearly better:
+                // a receipt the reader can't read (another language, blurry) is left as it was taken.
+                const w0 = await scanReadAsTaken(src, readWords);
+                const best = Math.max(wa, wb);
+                if (best < 8 || best < 2 * w0 || wa === wb) return 0;
                 return wb > wa ? 270 : 90;
             } finally { turned.delete(); }
         }
