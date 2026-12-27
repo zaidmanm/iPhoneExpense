@@ -151,16 +151,6 @@
             line-height: 28px;
         }
 
-        .app-header-logo {
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 14px;
-            font-weight: 600;
-            color: var(--amber-lt);
-            letter-spacing: 3px;
-            text-transform: uppercase;
-            line-height: 1;
-        }
-
         .app-header-sub {
             font-size: 9px;
             font-weight: 500;
@@ -241,16 +231,6 @@
         .tab-btn.active { color: var(--amber-lt); }
         .tab-btn.active::after { transform: scaleX(1); }
         .tab-icon { font-size: 19px; line-height: 1; }
-
-        /* Badge on tab */
-        .tab-badge {
-            position: absolute; top: 7px; right: calc(22% - 4px);
-            background: var(--amber); color: white;
-            font-size: 8px; font-weight: 700;
-            width: 14px; height: 14px; border-radius: 50%;
-            display: flex; align-items: center; justify-content: center;
-            font-family: 'JetBrains Mono', monospace;
-        }
 
         /* ── Tab Content Area ─────────────────────────── */
         .tab-content {
@@ -421,26 +401,6 @@
             letter-spacing: 0.3px;
         }
         .add-expense-btn:hover { border-color: var(--amber); color: var(--amber); background: var(--amber-pale); }
-
-        /* ── Total Banner ─────────────────────────────── */
-        .total-section {
-            background: var(--void);
-            border-radius: var(--r-lg);
-            padding: 18px 22px;
-            display: flex; align-items: center; justify-content: space-between;
-            margin-bottom: 12px;
-            position: relative; overflow: hidden;
-        }
-        .total-section::before {
-            content: '';
-            position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
-            background: linear-gradient(180deg, var(--amber-lt), var(--amber));
-        }
-        .total-section h3 {
-            font-size: 9px; font-weight: 800;
-            letter-spacing: 2px; text-transform: uppercase;
-            color: rgba(255,255,255,0.35);
-        }
         .amount {
             font-family: 'JetBrains Mono', monospace;
             font-size: 28px; font-weight: 600;
@@ -478,21 +438,7 @@
         .btn-rotate { background: var(--teal); color: white; }
         .btn-rotate:hover { background: #0f766e; }
 
-        .btn-flip { background: var(--surface-3); color: var(--ink); border: 1.5px solid var(--border); }
-        .btn-flip:hover { background: var(--border); }
-
-        .btn-warning { background: var(--amber-dim); color: var(--amber); border: 1.5px solid #f6d9a0; }
-        .btn-warning:hover { background: var(--amber); color: white; }
-
         .btn-small { padding: 7px 11px; font-size: 11px; }
-
-        /* ── Button Group ─────────────────────────────── */
-        .button-group {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 10px;
-            margin-bottom: 12px;
-        }
 
         /* ── Payment Tracking Button (legacy compat) ──── */
 
@@ -719,8 +665,6 @@
 
         /* ── Section (compat) ─────────────────────────── */
         .section { margin-bottom: 0; }
-        .section-title { display: none; }
-        .expense-item { display: flex; justify-content: space-between; align-items: center; }
 
         /* ── Responsive ───────────────────────────────── */
         @media (max-width: 520px) {
@@ -728,7 +672,6 @@
             .tab-nav { max-width: 100%; }
             .form-grid { grid-template-columns: 1fr; }
             .expense-entry { grid-template-columns: 1fr; }
-            .button-group { grid-template-columns: 1fr 1fr; }
         }
 
         /* ── Scrollbar ────────────────────────────────── */
@@ -748,19 +691,6 @@
             position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
             background: linear-gradient(180deg, var(--amber-lt), var(--amber));
         }
-        .summary-top {
-            display: flex; align-items: center; justify-content: space-between;
-            padding: 14px 20px 12px 20px;
-        }
-        .summary-divider { height: 1px; background: rgba(255,255,255,0.07); margin: 0 0; }
-        .summary-bottom {
-            display: flex; align-items: center; justify-content: space-between;
-            padding: 12px 20px; cursor: pointer; border: none;
-            background: none; width: 100%; font-family: 'Outfit', sans-serif;
-            transition: background 0.15s; text-align: left;
-        }
-        .summary-bottom:hover { background: rgba(255,255,255,0.04); }
-        .summary-bottom.all-paid { background: rgba(22,163,74,0.15); }
 
         /* ── Email Modal ──────────────────────────────── */
         .email-modal { display: none; position: fixed; z-index: 3000; inset: 0; background: rgba(0,0,0,0.65); align-items: flex-end; justify-content: center; }
@@ -1336,8 +1266,6 @@
         }
         // ───────────────────────────────────────────────────────────────────────────
 
-
-
         function showDialog(title, message, onOk) {
             document.getElementById('dialogTitle').textContent = title;
             document.getElementById('dialogMessage').textContent = message;
@@ -1386,38 +1314,6 @@
         let selectedCorner = null; // Track which corner is being dragged
         let submittedReports = []; // Store submitted reports for payment tracking
         
-        // Function to convert PDF to image
-        async function pdfToImage(pdfData) {
-            try {
-                // Check if PDF.js is loaded
-                if (typeof pdfjsLib === 'undefined') {
-                    console.error('PDF.js not loaded');
-                    return null;
-                }
-                
-                const loadingTask = pdfjsLib.getDocument(pdfData);
-                const pdf = await loadingTask.promise;
-                const page = await pdf.getPage(1); // Get first page
-                
-                const scale = 1.5; // Higher scale = better quality
-                const viewport = page.getViewport({ scale: scale });
-                
-                const canvas = document.createElement('canvas');
-                const context = canvas.getContext('2d');
-                canvas.height = viewport.height;
-                canvas.width = viewport.width;
-                
-                await page.render({
-                    canvasContext: context,
-                    viewport: viewport
-                }).promise;
-                
-                return canvas.toDataURL('image/jpeg', 0.85);
-            } catch (error) {
-                console.error('PDF to image conversion failed:', error);
-                return null;
-            }
-        }
         let openCvReady = false; // Track if OpenCV is loaded
 
         function onOpenCvReady() {
@@ -2019,7 +1915,7 @@
             event.stopPropagation();
             
             if (!receiptImages[expenseId]) {
-                alert('No receipt image to edit');
+                showDialog('No Picture', 'This expense has no receipt picture to edit.');
                 return;
             }
 
@@ -2083,18 +1979,6 @@
                 })(rotatedRaw);
             };
             img.src = cropImage.src;
-        }
-
-        function resetCrop() {
-            // No longer needed - removed
-        }
-
-        function zoomIn() {
-            // No longer needed - removed
-        }
-
-        function zoomOut() {
-            // No longer needed - removed
         }
 
         // ── Receipt scanner (OpenCV) ───────────────────────────────────────────────
@@ -2242,102 +2126,6 @@
             return scanRefineTop(src, quad);
         }
 
-        // Tilt of the printed text rows, in degrees (positive = turn counter-clockwise to level).
-        // Tries small turns and keeps the one where the text rows line up best.
-        function scanTextAngle(gray) {
-            const w = 400, h = Math.max(1, Math.round(gray.rows * w / gray.cols));
-            const small = new cv.Mat(), bin = new cv.Mat(), rot = new cv.Mat(), rows = new cv.Mat();
-            cv.resize(gray, small, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
-            cv.adaptiveThreshold(small, bin, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, 25, 15);
-            const center = new cv.Point(w / 2, h / 2);
-            const sharpness = a => {
-                const M = cv.getRotationMatrix2D(center, a, 1);
-                cv.warpAffine(bin, rot, M, new cv.Size(w, h), cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
-                M.delete();
-                cv.reduce(rot, rows, 1, cv.REDUCE_SUM, cv.CV_32F);
-                const d = rows.data32F; let s = 0;
-                for (let i = 1; i < d.length; i++) { const x = d[i] - d[i - 1]; s += x * x; }
-                return s;
-            };
-            let best = 0, bestS = -1;
-            try {
-                for (let a = -6; a <= 6.001; a += 0.5) { const s = sharpness(a); if (s > bestS) { bestS = s; best = a; } }
-                const c = best;
-                for (let a = c - 0.4; a <= c + 0.401; a += 0.1) { const s = sharpness(a); if (s > bestS) { bestS = s; best = a; } }
-            } finally { [small, bin, rot, rows].forEach(m => m.delete()); }
-            return Math.round(best * 10) / 10;
-        }
-
-        // Box around the printed text, leaving out torn paper edges and specks that touch the border
-        function scanTextBox(bin, alsoPaint, sides) {
-            const W = bin.cols, H = bin.rows;
-            const inv = new cv.Mat(), labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
-            cv.bitwise_not(bin, inv);
-            const n = cv.connectedComponentsWithStats(inv, labels, stats, cents, 8, cv.CV_32S);
-            const band = Math.round(Math.min(W, H) * 0.03);
-            let x0 = W, y0 = H, x1 = -1, y1 = -1, kept = 0;
-            const drop = new Uint8Array(n);
-            const cand = [];
-            // Typical character height, to tell letters from bits of torn edge near the sides
-            const hts = [];
-            for (let i = 1; i < n; i++) if (stats.intAt(i, cv.CC_STAT_AREA) >= 12) hts.push(stats.intAt(i, cv.CC_STAT_HEIGHT));
-            hts.sort((p, q) => p - q);
-            const charH = hts.length ? hts[Math.floor(hts.length / 2)] : 10;
-            for (let i = 1; i < n; i++) {
-                const x = stats.intAt(i, cv.CC_STAT_LEFT), y = stats.intAt(i, cv.CC_STAT_TOP);
-                const w = stats.intAt(i, cv.CC_STAT_WIDTH), h = stats.intAt(i, cv.CC_STAT_HEIGHT);
-                const a = stats.intAt(i, cv.CC_STAT_AREA);
-                if (a <= 4) { drop[i] = 1; continue; }                                   // speck
-                if (a < 12) continue;                                                    // dot (decimal point, period)
-                if (x <= band || y <= band || x + w >= W - band || y + h >= H - band) { drop[i] = 1; continue; }  // paper edge or background
-                if ((w > W * 0.6 && h < 6) || (h > H * 0.07 && w < Math.max(8, W * 0.025))) { drop[i] = 1; continue; }          // long thin line (fold or edge)
-                // Small bits close to the sides with no letters next to them (torn edge, tear marks) are
-                // not printing. Decimal points and dots sit next to digits and letters, so they stay.
-                if (sides && h < charH * 0.7 &&
-                    (x + w / 2 < sides[0] + W * 0.08 || x + w / 2 > sides[1] - W * 0.08)) {
-                    let near = false;
-                    for (let j = 1; j < n && !near; j++) {
-                        if (j === i || stats.intAt(j, cv.CC_STAT_HEIGHT) < charH * 0.7) continue;
-                        const jx = stats.intAt(j, cv.CC_STAT_LEFT), jy = stats.intAt(j, cv.CC_STAT_TOP);
-                        const jw = stats.intAt(j, cv.CC_STAT_WIDTH), jh = stats.intAt(j, cv.CC_STAT_HEIGHT);
-                        const gx = Math.max(0, Math.max(jx - (x + w), x - (jx + jw)));
-                        const gy = Math.max(0, Math.max(jy - (y + h), y - (jy + jh)));
-                        if (gx < charH * 1.2 && gy < charH * 0.5) near = true;
-                    }
-                    if (!near) { drop[i] = 1; continue; }
-                }
-                // Bits of the paper's side edge: thin pieces right on the line between the corners
-                if (sides && w < W * 0.03 && h > w * 1.5 &&
-                    (Math.abs(x + w / 2 - sides[0]) < W * 0.03 || Math.abs(x + w / 2 - sides[1]) < W * 0.03)) { drop[i] = 1; continue; }
-                cand.push({ x, y, w, h });
-            }
-            // The printed area: characters that have a neighbour of similar size on their row
-            // (bits of paper edge stand alone, so they don't stretch the box)
-            const big = cand.filter(c => c.h >= charH * 0.5);          // dots and dashes don't set the edges
-            const isNb = (c, o) => o !== c && o.h > c.h * 0.4 && o.h < c.h * 2.5 &&
-                Math.abs((o.y + o.h) - (c.y + c.h)) < Math.max(c.h, o.h) * 0.6 &&
-                Math.max(0, Math.max(o.x - (c.x + c.w), c.x - (o.x + o.w))) < charH * 2.5;
-            const nbs = big.map(c => big.filter(o => isNb(c, o)));
-            big.forEach((c, k) => { c.deg = nbs[k].length; });
-            big.forEach((c, k) => {
-                // part of a row of three or more (a pair of edge bits alone doesn't count)
-                const ok = c.deg >= 2 || (c.deg === 1 && nbs[k][0].deg >= 2);
-                if (ok) { x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y); x1 = Math.max(x1, c.x + c.w); y1 = Math.max(y1, c.y + c.h); kept++; }
-            });
-            // Paint the paper edges and folds white so they don't show as black lines
-            const L = labels.data32S, B = bin.data, P = alsoPaint ? alsoPaint.data : null;
-            for (let p = 0; p < L.length; p++) if (drop[L[p]]) { B[p] = 255; if (P) P[p] = 255; }
-            [inv, labels, stats, cents].forEach(m => m.delete());
-            if (kept < 5 || x1 <= x0 || y1 <= y0) return null;
-            const tight = { x0, y0, x1, y1 };
-            const pad = Math.round(W * 0.04);
-            x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad);
-            x1 = Math.min(W, x1 + pad); y1 = Math.min(H, y1 + pad);
-            const rect = new cv.Rect(x0, y0, x1 - x0, y1 - y0);
-            rect.tight = tight;
-            return rect;
-        }
-
         // Finds the printed lines: for each, its middle height, slope (dy/dx) and left/right ends
         function scanTextLines(bin) {
             const W = bin.cols, H = bin.rows;
@@ -2376,76 +2164,6 @@
             return out;
         }
 
-        // Straight-line fit x = a + b*y through points, dropping the worst points twice
-        function scanFitXofY(pts) {
-            let use = pts.slice(), a = 0, b = 0;
-            for (let pass = 0; pass < 3 && use.length >= 3; pass++) {
-                const n = use.length, my = use.reduce((s, p) => s + p.y, 0) / n, mx = use.reduce((s, p) => s + p.x, 0) / n;
-                let num = 0, den = 0;
-                use.forEach(p => { num += (p.y - my) * (p.x - mx); den += (p.y - my) ** 2; });
-                b = den ? num / den : 0; a = mx - b * my;
-                const res = use.map(p => Math.abs(p.x - (a + b * p.y)));
-                const lim = Math.max(4, [...res].sort((x, y) => x - y)[Math.floor(res.length * 0.7)] * 1.5);
-                use = use.filter((p, i) => res[i] <= lim);
-            }
-            return { a, b, n: use.length };
-        }
-
-        // Bends the scan so each printed line is level (the slope can change from top to bottom, as with
-        // a curled or creased receipt) and the left text edge runs straight down.
-        // Returns {mapX, mapY} for cv.remap, or null when there aren't enough lines to go by.
-        function scanDewarpMaps(lines, W, H) {
-            if (lines.length < 4) return null;
-            // Slope at every height: a smooth straight-line trend from top to bottom, fitted through the
-            // lines' slopes (lines on a fold that disagree with the rest are left out), so the picture
-            // never gets pulled out of shape locally
-            let use = lines.map(l => ({ y: l.y, s: l.s, w: l.w }));
-            let ka = 0, kb = 0;
-            for (let pass = 0; pass < 3 && use.length >= 3; pass++) {
-                const sw = use.reduce((t, p) => t + p.w, 0);
-                const my = use.reduce((t, p) => t + p.w * p.y, 0) / sw, ms = use.reduce((t, p) => t + p.w * p.s, 0) / sw;
-                let num = 0, den = 0;
-                use.forEach(p => { num += p.w * (p.y - my) * (p.s - ms); den += p.w * (p.y - my) ** 2; });
-                kb = den ? num / den : 0; ka = ms - kb * my;
-                const res = use.map(p => Math.abs(p.s - (ka + kb * p.y)));
-                const lim = Math.max(0.01, [...res].sort((x, y) => x - y)[Math.floor(res.length * 0.7)] * 1.5);
-                use = use.filter((p, i) => res[i] <= lim);
-            }
-            const maxS = Math.tan(8 * Math.PI / 180);
-            const slopeAt = y => Math.max(-maxS, Math.min(maxS, ka + kb * y));
-            // Left text edge: lines that start near the leftmost start
-            const minLeft = Math.min(...lines.map(l => l.left));
-            const leftPts = lines.filter(l => l.left < minLeft + W * 0.06).map(l => ({ y: l.y, x: l.left }));
-            const edge = leftPts.length >= 4 ? scanFitXofY(leftPts) : null;
-            const useEdge = edge && edge.n >= 4 && Math.abs(edge.b) < 0.15;
-            const cx = W / 2, cy = H / 2;
-            const mapX = new cv.Mat(H, W, cv.CV_32FC1), mapY = new cv.Mat(H, W, cv.CV_32FC1);
-            const MX = mapX.data32F, MY = mapY.data32F;
-            for (let y = 0; y < H; y++) {
-                const s = slopeAt(y);
-                const shift = useEdge ? edge.b * (y - cy) : 0;    // left edge leans: slide this row back
-                const row = y * W;
-                for (let x = 0; x < W; x++) {
-                    MX[row + x] = x + shift;
-                    MY[row + x] = y + s * (x - cx);
-                }
-            }
-            return { mapX, mapY };
-        }
-
-        // How level the lines are: average absolute slope in degrees, and left-edge lean in degrees
-        function scanMeasureLevel(bin) {
-            const lines = scanTextLines(bin);
-            if (!lines.length) return null;
-            const deg = v => Math.atan(v) * 180 / Math.PI;
-            const avg = lines.reduce((s, l) => s + Math.abs(deg(l.s)), 0) / lines.length;
-            const worst = Math.max(...lines.map(l => Math.abs(deg(l.s))));
-            const minLeft = Math.min(...lines.map(l => l.left));
-            const leftPts = lines.filter(l => l.left < minLeft + bin.cols * 0.06).map(l => ({ y: l.y, x: l.left }));
-            const edge = leftPts.length >= 3 ? scanFitXofY(leftPts) : { b: 0 };
-            const H = bin.rows, part = (a, b) => { const L = lines.filter(l => l.y >= a * H && l.y < b * H); return L.length ? +(L.reduce((s, l) => s + deg(l.s), 0) / L.length).toFixed(2) : null; };
-            return { lines: lines.length, avgDeg: +avg.toFixed(2), worstDeg: +worst.toFixed(2), topDeg: part(0, 1/3), midDeg: part(1/3, 2/3), bottomDeg: part(2/3, 1.01), leftLeanDeg: +deg(edge.b).toFixed(2) };
-        }
 
         // Torn or folded tops are common, and corner lines can land on the printing. Using the printed
         // text: move the top two corners to a line just above the first printed row, parallel to it,
@@ -3218,111 +2936,6 @@
             if (type === 'success') showStatus.timer = setTimeout(() => { statusDiv.style.display = 'none'; }, 4000);
         }
 
-        function detectDocumentEdges(img, canvas, ctx) {
-            // Always start with default corners
-            setDefaultCorners(canvas);
-            
-            try {
-                // Create a temporary canvas to get image data
-                const tempCanvas = document.createElement('canvas');
-                tempCanvas.width = img.naturalWidth;
-                tempCanvas.height = img.naturalHeight;
-                const tempCtx = tempCanvas.getContext('2d');
-                tempCtx.drawImage(img, 0, 0);
-                
-                console.log('Starting edge detection...');
-                
-                // Convert to OpenCV mat
-                let src = cv.imread(tempCanvas);
-                let gray = new cv.Mat();
-                let blurred = new cv.Mat();
-                let edged = new cv.Mat();
-                
-                // Convert to grayscale
-                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-                
-                // Blur and edge detection
-                cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0);
-                cv.Canny(blurred, edged, 75, 200);
-                
-                // Find contours
-                let contours = new cv.MatVector();
-                let hierarchy = new cv.Mat();
-                cv.findContours(edged, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-                
-                console.log('Found', contours.size(), 'contours');
-                
-                // Find largest contour
-                let maxArea = 0;
-                let maxContourIndex = -1;
-                for (let i = 0; i < contours.size(); i++) {
-                    let area = cv.contourArea(contours.get(i));
-                    if (area > maxArea) {
-                        maxArea = area;
-                        maxContourIndex = i;
-                    }
-                }
-                
-                console.log('Largest contour index:', maxContourIndex, 'area:', maxArea);
-                
-                if (maxContourIndex >= 0 && maxArea > (img.naturalWidth * img.naturalHeight * 0.1)) {
-                    let contour = contours.get(maxContourIndex);
-                    let peri = cv.arcLength(contour, true);
-                    let approx = new cv.Mat();
-                    cv.approxPolyDP(contour, approx, 0.02 * peri, true);
-                    
-                    console.log('Approximated contour has', approx.rows, 'points');
-                    
-                    // If we found a quadrilateral
-                    if (approx.rows === 4) {
-                        // Scale corners from natural image size to displayed canvas size
-                        const scaleX = canvas.width / img.naturalWidth;
-                        const scaleY = canvas.height / img.naturalHeight;
-                        
-                        corners = [];
-                        for (let i = 0; i < 4; i++) {
-                            let x = approx.data32S[i * 2] * scaleX;
-                            let y = approx.data32S[i * 2 + 1] * scaleY;
-                            
-                            // Ensure corners are within bounds with margin
-                            x = Math.max(15, Math.min(canvas.width - 15, x));
-                            y = Math.max(15, Math.min(canvas.height - 15, y));
-                            
-                            corners.push({ x, y });
-                        }
-                        
-                        // Order corners: top-left, top-right, bottom-right, bottom-left
-                        corners = orderCorners(corners);
-                        
-                        console.log('Detected corners:', corners);
-                        console.log('Canvas size:', canvas.width, 'x', canvas.height);
-                    } else {
-                        console.log('Not a quadrilateral, using default corners');
-                    }
-                    
-                    approx.delete();
-                } else {
-                    console.log('No suitable contour found, using default corners');
-                }
-                
-                // Clean up
-                src.delete();
-                gray.delete();
-                blurred.delete();
-                edged.delete();
-                contours.delete();
-                hierarchy.delete();
-                
-            } catch (e) {
-                console.error('Edge detection failed:', e);
-                // Corners are already set to defaults at the start
-            }
-            
-            // Always draw the corners
-            console.log('Drawing corners:', corners);
-            drawCorners(ctx, canvas);
-        }
-
         function setDefaultCorners(canvas) {
             // Plain starting box, a little inside the photo (most photos frame the receipt)
             const margin = Math.max(40, Math.round(Math.min(canvas.width, canvas.height) * 0.08));
@@ -3332,46 +2945,6 @@
                 { x: canvas.width - margin, y: canvas.height - margin }, // bottom-right
                 { x: margin, y: canvas.height - margin } // bottom-left
             ];
-        }
-
-        function orderCorners(pts) {
-            // Calculate center point
-            const centerX = pts.reduce((sum, p) => sum + p.x, 0) / pts.length;
-            const centerY = pts.reduce((sum, p) => sum + p.y, 0) / pts.length;
-            
-            // Sort by angle from center
-            pts.forEach(p => {
-                p.angle = Math.atan2(p.y - centerY, p.x - centerX);
-            });
-            
-            pts.sort((a, b) => a.angle - b.angle);
-            
-            // Find top-left (smallest angle in upper half)
-            let topLeft = 0;
-            let minY = pts[0].y;
-            pts.forEach((p, i) => {
-                if (p.y < minY) {
-                    minY = p.y;
-                    topLeft = i;
-                }
-            });
-            
-            // Rotate array so top-left is first
-            const ordered = [];
-            for (let i = 0; i < 4; i++) {
-                ordered.push(pts[(topLeft + i) % 4]);
-            }
-            
-            // Ensure correct order: top-left, top-right, bottom-right, bottom-left
-            // Check if we need to reverse (if second point is actually bottom-left)
-            if (ordered[1].y > ordered[0].y && ordered[1].x < ordered[0].x) {
-                ordered.reverse();
-                const temp = ordered[0];
-                ordered[0] = ordered[ordered.length - 1];
-                ordered[ordered.length - 1] = temp;
-            }
-            
-            return ordered;
         }
 
         function drawCorners(ctx, canvas) {
@@ -3833,15 +3406,6 @@
             }
         }
 
-        function clearLocalStorage() {
-            if (confirm('⚠️ This will clear the auto-saved data for THIS location.\n\nThe form will remain as-is, but when you refresh or reopen, it will start fresh.\n\nAre you sure?')) {
-                localStorage.removeItem('expenseReportData');
-                localStorage.removeItem('receiptImagesData');
-                updateStorageInfo(); // Update display
-                alert('✓ Auto-save cleared! Current form data is still here, but won\'t reload on next visit unless you make changes.');
-            }
-        }
-
         // Payment Tracking Functions
         // ── localFileStatus: device-local file availability, never synced to Gist ──
         function getLocalFileStatus() {
@@ -4165,7 +3729,6 @@
         // What the save location is called. The phone only tells the app a file's name, never
         // the folder's, so the folder name is whatever Mike types; otherwise the file is named.
 
-
         function showCloudStatus() {
             const cfg = getGistCfg();
             const el = document.getElementById('advCloudStatus');
@@ -4223,7 +3786,6 @@
                 if (e.name !== 'AbortError') showDialog('Error', e.message);
             }
         }
-
 
         // ── Export JSON backup ─────────────────────────────────────────────────────
 
