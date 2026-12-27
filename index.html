@@ -686,6 +686,13 @@
 
         /* ── Custom Dialog ────────────────────────────── */
         .amount-from-scan { background: #fff7e0 !important; border-color: var(--amber) !important; }
+        .amount-row { display: flex; gap: 6px; align-items: stretch; }
+        .amount-row .expense-amount { flex: 1; min-width: 0; }
+        /* "Read" rereads the amount from the receipt; shown only when the expense has a picture */
+        .read-amount-btn { display: none; flex: 0 0 auto; padding: 0 10px; font-size: 13px; font-weight: 600;
+            border: 1px solid var(--amber); background: #fff7e0; color: #7a5200; border-radius: 8px; cursor: pointer; }
+        .read-amount-btn:disabled { opacity: 0.5; }
+        .expense-entry:has(.receipt-preview img) .read-amount-btn { display: inline-flex; align-items: center; }
         .scan-amount-note { font-size: 11px; color: var(--ash); margin-top: 4px; line-height: 1.4; }
         .pdf-viewer { display: none; position: fixed; z-index: 19000; inset: 0; background: rgba(20,20,20,0.96); flex-direction: column; }
         .pdf-viewer.show { display: flex; }
@@ -1863,7 +1870,10 @@
                         </div>
                         <div class="form-group">
                             <label>Amount ($)</label>
-                            <input type="number" class="expense-amount" placeholder="0.00" step="0.01" min="0" oninput="calculateTotal()">
+                            <div class="amount-row">
+                                <input type="number" class="expense-amount" placeholder="0.00" step="0.01" min="0" oninput="calculateTotal()">
+                                <button type="button" class="read-amount-btn" title="Read the amount from the receipt again" onclick="scanRereadAmount(${expenseId}, this)">🔍 Read</button>
+                            </div>
                         </div>
                     </div>
 
@@ -2935,7 +2945,7 @@
             if (!note && input) {
                 note = document.createElement('div');
                 note.className = 'scan-amount-note';
-                input.parentElement.appendChild(note);
+                (input.closest('.form-group') || input.parentElement).appendChild(note);
             }
             if (note) { note.textContent = text || ''; note.style.display = text ? '' : 'none'; }
         }
@@ -2989,6 +2999,15 @@
                 console.warn('Amount reading failed:', e);
                 scanAmountNote(entry, `Couldn't read the amount (${e.message || 'error'}). Please type it.`);
             }
+        }
+
+        // "Read" button: reads the amount from the saved picture again, picture unchanged
+        async function scanRereadAmount(expenseId, btn) {
+            const img = receiptImages[expenseId];
+            if (!img) return;
+            if (btn) btn.disabled = true;
+            try { await scanReadAmount(expenseId, img); }
+            finally { if (btn) btn.disabled = false; }
         }
 
         // Words the text reader is sure of (used to tell upright from upside down)
