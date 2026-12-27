@@ -2674,16 +2674,21 @@
         // Reads the money lines of one OCR text: total line, subtotal, tax and every amount
         function scanReadParts(text) {
             // An amount: never part of a date or time (27.12.26, 27/12, 06:42) or a percentage
-            const money = /(?:\$\s*)?(?<![\d.,\/:])(\d{1,5}(?:,\d{3})*[.,]\s?\d{2})(?![\d%]|[.,\/:]\d)/g;
-            const toNum = s => parseFloat(s.replace(/\s/g, '').replace(/,(\d{3})/g, '$1').replace(',', '.'));
+            // (1.234,56 with dots for thousands, as in Spanish, also counts)
+            const money = /(?:[$€]\s*)?(?<![\d.,\/:])(\d{1,3}(?:\.\d{3})+,\d{2}|\d{1,5}(?:,\d{3})*[.,]\s?\d{2})(?![\d%]|[.,\/:]\d)/g;
+            const toNum = s => {
+                s = s.replace(/\s/g, '');
+                if (/^\d{1,3}(\.\d{3})+,\d{2}$/.test(s)) return parseFloat(s.replace(/\./g, '').replace(',', '.'));
+                return parseFloat(s.replace(/,(\d{3})/g, '$1').replace(',', '.'));
+            };
             const amountsIn = l => { const out = []; let m; money.lastIndex = 0; while ((m = money.exec(l))) out.push(toNum(m[1])); return out.filter(n => n > 0 && n < 100000); };
             const lines = text.split(/\n/).map(l => l.trim()).filter(Boolean);
-            // English and Hebrew words (לתשלום = to pay, סה"כ / סך הכל = total)
-            const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid|לתשלום|סה["״']?כ|סך\s*הכ[לו])/i;
-            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t)/i;
-            const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b|מע["״']?מ/i;
-            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b|עודף|הנחה)/i;
-            const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due)/i;
+            // English, Spanish and Hebrew words (לתשלום = to pay, סה"כ / סך הכל = total)
+            const TOTAL = /(t[o0]ta[l1i]|amount\s*due|balance\s*due|amount\s*paid|importe|a\s*pagar|לתשלום|סה["״']?כ|סך\s*הכ[לו])/i;
+            const SUB   = /(\bs\w?b\s*-?\s*t[o0]ta|sub\s*-?\s*t|base\s*imponible)/i;
+            const TAX   = /\bta[xk]\b|sales\s*tax|\bhst\b|\bgst\b|\bvat\b|\biva\b|impuesto|מע["״']?מ/i;
+            const NOT   = /(savings|discount|you\s*saved|\btip\b|change|cash\s*back|items?\b|\bqty\b|cambio|descuento|propina|entregado|efectivo|עודף|הנחה)/i;
+            const STRONG = /(grand\s*t[o0]tal|amount\s*due|balance\s*due|t[o0]tal\s*due|total\s*a\s*pagar|importe\s*total)/i;
             const parts = { total: null, totalScore: -1, subtotal: null, tax: null, amounts: [] };
             lines.forEach((l, i) => {
                 let nums = amountsIn(l);
@@ -2693,7 +2698,7 @@
                 if (!nums.length) return;
                 const val = nums[nums.length - 1];
                 if (SUB.test(l)) { parts.subtotal = val; return; }
-                if (TAX.test(l) && !TOTAL.test(l)) { if (!/כולל/.test(l)) parts.tax = (parts.tax || 0) + val; return; }
+                if (TAX.test(l) && !TOTAL.test(l)) { if (!/כולל|incluido|incl/i.test(l)) parts.tax = (parts.tax || 0) + val; return; }
                 if (TOTAL.test(l) && !NOT.test(l)) {
                     const score = (STRONG.test(l) ? 2 : 1) + i / 1000;   // later lines win ties
                     if (score > parts.totalScore) { parts.totalScore = score; parts.total = val; }
@@ -2892,8 +2897,8 @@
                     s.onload = resolve;
                     s.onerror = () => reject(new Error('the text reader could not be downloaded'));
                     document.head.appendChild(s);
-                }).then(() => Tesseract.createWorker(['eng', 'heb'], 1, {
-                    // English and Hebrew reading data, kept with the app itself
+                }).then(() => Tesseract.createWorker(['eng', 'spa', 'heb'], 1, {
+                    // English, Spanish and Hebrew reading data, kept with the app itself
                     workerPath: SCAN_OCR.worker, corePath: SCAN_OCR.core, langPath: new URL('lib/tessdata', location.href).href
                 })).catch(e => { scanOcrWorkerPromise = null; throw e; });
             }
