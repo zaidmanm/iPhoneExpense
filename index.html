@@ -3182,23 +3182,23 @@
             corners[j] = { x: start[j].x + t * paths[1][1].vx, y: start[j].y + t * paths[1][1].vy };
         }
 
-        // Moves one corner. For a screenshot the box stays a rectangle (its neighbours follow).
+        // Moves one corner freely (screenshots too: their box only starts as a rectangle)
         function scanMoveCorner(i, x, y, canvas) {
             x = Math.max(0, Math.min(canvas.width, x));
             y = Math.max(0, Math.min(canvas.height, y));
-            if (!scanScreenShot) { corners[i] = { x, y }; return; }
-            const o = corners[(i + 2) % 4], MIN = 40;
-            if (i === 0 || i === 3) x = Math.min(x, o.x - MIN); else x = Math.max(x, o.x + MIN);
-            if (i === 0 || i === 1) y = Math.min(y, o.y - MIN); else y = Math.max(y, o.y + MIN);
             corners[i] = { x, y };
-            const sameY = [1, 0, 3, 2][i], sameX = [3, 2, 1, 0][i];
-            corners[sameY] = { x: corners[sameY].x, y };
-            corners[sameX] = { x, y: corners[sameX].y };
         }
 
         function stopDraggingCorner() {
             selectedCorner = null;
             scanDragStart = null;
+        }
+
+        // True when the 4 corners still make a straight, upright box (within 1% of the picture)
+        function scanIsBox(pts, w, h) {
+            const q = scanOrderQuad(pts), tx = w * 0.01, ty = h * 0.01;
+            return Math.abs(q[0].y - q[1].y) <= ty && Math.abs(q[3].y - q[2].y) <= ty &&
+                   Math.abs(q[0].x - q[3].x) <= tx && Math.abs(q[1].x - q[2].x) <= tx;
         }
 
         function applyPerspectiveCorrection() {
@@ -3249,6 +3249,23 @@
                 tempCtx.drawImage(cropImage, 0, 0);
                 
                 const expId = currentCropExpenseId;
+                if (scanScreenShot && !scanIsBox(srcCorners, cropImage.naturalWidth, cropImage.naturalHeight)) {
+                    // Screenshot whose corners were moved off a straight box: straightened, colours kept,
+                    // no paper clean-up, then shrunk like any screenshot
+                    const src = cv.imread(tempCanvas);
+                    const q = scanOrderQuad(srcCorners);
+                    const w = Math.max(1, Math.round(width)), h = Math.max(1, Math.round(height));
+                    const from = cv.matFromArray(4, 1, cv.CV_32FC2, q.flatMap(p => [p.x, p.y]));
+                    const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+                    const M = cv.getPerspectiveTransform(from, to);
+                    const out = new cv.Mat();
+                    cv.warpPerspective(src, out, M, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE);
+                    const outCanvas = document.createElement('canvas');
+                    cv.imshow(outCanvas, out);
+                    [src, from, to, M, out].forEach(m => m.delete());
+                    scanSaveImage(expId, scanShrinkScreen(outCanvas, 0, 0, w, h));
+                    return;
+                }
                 if (scanScreenShot) {
                     // Screenshot: plain crop + shrink, no straightening or paper clean-up
                     const xs = srcCorners.map(c => c.x), ys = srcCorners.map(c => c.y);
