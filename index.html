@@ -3113,7 +3113,8 @@
                 scanDragStart = { x, y, corners: corners.map(c => ({ x: c.x, y: c.y })) };
         }
 
-        // Moves line k (corners k and k+1) straight in or out, keeping its angle
+        // Moves line k (corners k and k+1) in or out, keeping its angle. Each of its two corners
+        // slides along the line that crosses it (its neighbouring side), so the sides keep their slant.
         function scanMoveEdge(k, x, y, canvas) {
             if (!scanDragStart) return;
             const start = scanDragStart.corners;
@@ -3122,21 +3123,34 @@
             const len = Math.hypot(ex, ey) || 1;
             const nx = -ey / len, ny = ex / len;                  // across the line
             let t = (x - scanDragStart.x) * nx + (y - scanDragStart.y) * ny;
-            // Keep both corners on the picture
-            for (const c of [start[i], start[j]]) {
+            const MIN = 40;
+            // For each corner: which way it moves for each pixel the line moves across,
+            // and how far it may go before it gets too close to the far end of its side
+            const path = (c, far) => {
+                const dx = far.x - c.x, dy = far.y - c.y, dl = Math.hypot(dx, dy) || 1;
+                const dn = dx * nx + dy * ny;                       // how much of the side runs across the line
+                if (Math.abs(dn) < 0.2 * dl) return { vx: nx, vy: ny, tMax: null };   // side nearly along the line: move straight
+                const sMax = Math.max(0, (dl - MIN) / dl);
+                return { vx: dx / dn, vy: dy / dn, tMax: sMax * dn };
+            };
+            const paths = [[start[i], path(start[i], start[(i + 3) % 4])], [start[j], path(start[j], start[(j + 1) % 4])]];
+            for (const [c, p] of paths) {
+                // Keep the corner on the picture
                 const lim = (v, n, max) => {
                     if (Math.abs(n) < 1e-6) return;
                     const t0 = (0 - v) / n, t1 = (max - v) / n;
                     t = Math.max(Math.min(t0, t1), Math.min(Math.max(t0, t1), t));
                 };
-                lim(c.x, nx, canvas.width);
-                lim(c.y, ny, canvas.height);
+                lim(c.x, p.vx, canvas.width);
+                lim(c.y, p.vy, canvas.height);
+                // Keep a small gap to the far corner of its side
+                if (p.tMax !== null) t = p.tMax > 0 ? Math.min(t, p.tMax) : Math.max(t, p.tMax);
             }
             // Keep at least a small gap to the opposite line
-            const o = start[(k + 2) % 4], gap = (o.x - start[i].x) * nx + (o.y - start[i].y) * ny, MIN = 40;
+            const o = start[(k + 2) % 4], gap = (o.x - start[i].x) * nx + (o.y - start[i].y) * ny;
             if (gap > 0) t = Math.min(t, gap - MIN); else t = Math.max(t, gap + MIN);
-            corners[i] = { x: start[i].x + t * nx, y: start[i].y + t * ny };
-            corners[j] = { x: start[j].x + t * nx, y: start[j].y + t * ny };
+            corners[i] = { x: start[i].x + t * paths[0][1].vx, y: start[i].y + t * paths[0][1].vy };
+            corners[j] = { x: start[j].x + t * paths[1][1].vx, y: start[j].y + t * paths[1][1].vy };
         }
 
         // Moves one corner. For a screenshot the box stays a rectangle (its neighbours follow).
