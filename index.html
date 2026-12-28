@@ -533,6 +533,10 @@
         }
         .scan-btn-row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
         .scan-btn-row .btn { min-width: 140px; }
+        /* Corner screen: Apply, Keep Original and the two turn buttons share one line on a phone */
+        .scan-btn-row.with-turn { flex-wrap: nowrap; gap: 6px; }
+        .scan-btn-row.with-turn .btn { min-width: 0; flex: 1 1 auto; padding: 10px 6px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .scan-btn-row.with-turn .btn-turn { flex: 0 0 44px; padding: 10px 0; font-size: 18px; line-height: 1; }
         .crop-controls { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-bottom: 16px; }
         .crop-controls .btn { padding: 10px 18px; font-size: 13px; }
         .crop-actions { display: flex; gap: 12px; justify-content: center; padding-top: 16px; border-top: 1px solid var(--border); }
@@ -1036,6 +1040,7 @@
 
             <div id="cropControls" class="crop-controls">
                 <button class="btn btn-success" onclick="scanStraightenFromEditor()">📐 Straighten Receipt</button>
+                <button class="btn btn-rotate" onclick="rotateCropImage(270)">↶ Rotate Left 90°</button>
                 <button class="btn btn-rotate" onclick="rotateCropImage(90)">↷ Rotate Right 90°</button>
             </div>
 
@@ -1043,9 +1048,11 @@
 
             <div id="perspectiveControls" style="display:none; margin-top: 10px; padding: 10px 12px; background: var(--blue-pale); border: 1px solid #bfdbfe; border-radius: 10px; text-align: center;">
                 <p id="scanHint" style="margin: 0 0 10px 0; color: var(--blue); font-weight: 600; font-size: 13px;">📍 Drag any corner that isn't on the receipt's corner, then tap Apply</p>
-                <div class="scan-btn-row">
+                <div class="scan-btn-row with-turn">
+                    <button class="btn btn-rotate btn-turn" title="Rotate left 90°" aria-label="Rotate left 90°" onclick="scanTurn(270)">↶</button>
                     <button class="btn btn-success" onclick="applyPerspectiveCorrection()">✓ Apply & Save</button>
                     <button class="btn btn-secondary" id="scanCancelBtn" onclick="scanCancelOrKeep()">Cancel</button>
+                    <button class="btn btn-rotate btn-turn" title="Rotate right 90°" aria-label="Rotate right 90°" onclick="scanTurn(90)">↷</button>
                 </div>
             </div>
 
@@ -1940,7 +1947,23 @@
             document.getElementById('statusMessage').style.display = 'none';
         }
 
-        function rotateCropImage(degrees) {
+        // Corner screen: turns the picture a quarter turn and turns the corners with it,
+        // so corners already found or dragged stay on the same spots of the receipt
+        let scanTurnedCorners = null;   // corners as parts of the width and height, for after the turn
+        let scanTurning = false;
+        function scanTurn(degrees) {
+            const canvas = document.getElementById('perspectiveCanvas');
+            if (scanTurning || !canvas || !canvas.width || !corners || corners.length !== 4) return;
+            scanTurning = true;
+            const f = corners.map(c => ({ x: c.x / canvas.width, y: c.y / canvas.height }));
+            // Right turn: a point at (x, y) goes to (1 - y, x); left turn: to (y, 1 - x).
+            // The corner names move round one place (the old bottom-left becomes the top-left on a right turn).
+            const turnPt = p => degrees === 90 ? { x: 1 - p.y, y: p.x } : { x: p.y, y: 1 - p.x };
+            scanTurnedCorners = [0, 1, 2, 3].map(k => turnPt(f[degrees === 90 ? (k + 3) % 4 : (k + 1) % 4]));
+            rotateCropImage(degrees, () => { scanTurning = false; togglePerspectiveMode(); });
+        }
+
+        function rotateCropImage(degrees, afterTurn) {
             const cropImage = document.getElementById('cropImage');
             const canvas = document.createElement('canvas');
             const ctx = canvas.getContext('2d');
@@ -1963,7 +1986,7 @@
                 // Turned once and saved once (no extra shrinking for a picture under the size target)
                 const rotatedRaw = scanReencode(canvas);
                 (function(rotatedImage) {
-                    cropImage.onload = function() { cropImage.onload = null; scanFitImage(); };
+                    cropImage.onload = function() { cropImage.onload = null; scanFitImage(); if (afterTurn) afterTurn(); };
                     cropImage.src = rotatedImage;
                     receiptImages[currentCropExpenseId] = rotatedImage;
                     
@@ -2851,8 +2874,12 @@
                 canvas.style.touchAction = 'none';
                 
                 // Set default corners, then look for the receipt's own corners
+                // (after a turn, the corners already on the receipt are turned with it instead)
                 setDefaultCorners(canvas);
-                const autoFound = scanAutoCorners(cropImage, canvas);
+                const turned = scanTurnedCorners;
+                scanTurnedCorners = null;
+                if (turned) corners = turned.map(p => ({ x: p.x * canvas.width, y: p.y * canvas.height }));
+                const autoFound = turned ? true : scanAutoCorners(cropImage, canvas);
                 
                 if (!corners || corners.length !== 4) {
                     showStatus('❌ Failed to create corners', 'error');
@@ -2877,6 +2904,8 @@
                     return false;
                 }
                 
+                if (turned) showStatus("✓ Turned. Drag any corner that's off, then tap Apply.", 'success');
+
                 // Show perspective controls, hide normal controls
                 document.getElementById('scanCancelBtn').textContent = scanAutoMode ? 'Keep Original' : 'Cancel';
                 document.getElementById('perspectiveControls').style.display = 'block';
