@@ -2821,9 +2821,12 @@
             // Everything but the picture area, then the area gets the rest of the screen: the same
             // height whatever the picture's shape, so the buttons don't move when it turns
             if (area) area.style.height = 'auto';
+            // (on a phone the box is stretched to the full screen; that stretch must not count)
+            box.style.minHeight = '0px';
             const areaBorder = area ? area.offsetHeight - area.clientHeight : 0;
             const rest = box.getBoundingClientRect().height - (area ? area.getBoundingClientRect().height : img.getBoundingClientRect().height);
             const h = Math.max(160, Math.floor(vh - rest - outer - 6));
+            box.style.minHeight = '';
             if (area) area.style.height = h + 'px';
             img.style.maxHeight = Math.max(100, h - areaBorder) + 'px';
             document.getElementById('cropModal').scrollTop = 0;
