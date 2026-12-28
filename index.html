@@ -646,6 +646,14 @@
 
         /* ── Custom Dialog ────────────────────────────── */
         .amount-from-scan { background: #fff7e0 !important; border-color: var(--amber) !important; }
+        .cat-pick { position: relative; }
+        .cat-pick-tap { position: absolute; inset: 0; width: 100%; height: 100%; background: transparent; border: none; cursor: pointer; }
+        .cat-sheet { display: none; position: fixed; inset: 0; z-index: 3000; background: rgba(0,0,0,0.45); align-items: flex-end; justify-content: center; }
+        .cat-sheet.show { display: flex; }
+        .cat-sheet-panel { width: 100%; max-width: 520px; background: var(--surface); border-radius: 16px 16px 0 0; padding: 10px 14px calc(14px + env(safe-area-inset-bottom)); box-shadow: 0 -6px 24px rgba(0,0,0,0.2); }
+        .cat-sheet-title { font-size: 12px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--ash); text-align: center; padding: 4px 0 8px; }
+        .cat-sheet-item { display: block; width: 100%; padding: 13px 14px; margin: 0; font-family: inherit; font-size: 16px; text-align: left; background: none; border: none; border-top: 1px solid var(--border); color: var(--ink); cursor: pointer; }
+        .cat-sheet-item.chosen { font-weight: 700; color: var(--blue); }
         .amount-row { display: flex; gap: 6px; align-items: stretch; }
         .amount-row .expense-amount { flex: 1; min-width: 0; }
         /* "Read" rereads the amount from the receipt; shown only when the expense has a picture */
@@ -1069,6 +1077,14 @@
             <div id="cropActions" class="crop-actions">
                 <button class="btn btn-secondary" onclick="closeCropModal()">Close</button>
             </div>
+        </div>
+    </div>
+
+    <!-- Category list: a panel at the bottom of the screen -->
+    <div class="cat-sheet" id="catSheet" onclick="if (event.target === this) closeCategorySheet()">
+        <div class="cat-sheet-panel">
+            <div class="cat-sheet-title">Category</div>
+            <div id="catSheetList"></div>
         </div>
     </div>
 
@@ -1630,7 +1646,7 @@
                         const entry = document.getElementById(`expense-${expenseId}`);
                         if (entry) {
                             if (expense.date) entry.querySelector('.expense-date').value = expense.date;
-                            if (expense.category) entry.querySelector('.expense-category').value = expense.category;
+                            if (expense.category) setExpenseCategory(entry, expense);
                             if (expense.description) entry.querySelector('.expense-description').value = expense.description;
                             if (expense.amount) entry.querySelector('.expense-amount').value = expense.amount;
                         }
@@ -1745,6 +1761,42 @@
             });
         }
 
+        // Expense categories. Airfare, Parking, Office Supplies and Internet/Phone were folded into Other.
+        const EXPENSE_CATEGORIES = ['Hotel', 'Meals', 'Car Rental', 'Gas/Fuel', 'Tolls', 'Taxi/Uber', 'Other'];
+
+        // Restores a saved category; an old one that is no longer on the list becomes Other,
+        // and its name goes into an empty description so nothing is lost
+        function setExpenseCategory(entry, expense) {
+            const sel = entry.querySelector('.expense-category');
+            if (EXPENSE_CATEGORIES.includes(expense.category)) { sel.value = expense.category; return; }
+            sel.value = 'Other';
+            const desc = entry.querySelector('.expense-description');
+            if (!expense.description && desc && !desc.value) { desc.value = expense.category; expense.description = expense.category; }
+        }
+
+        // The category list opens as a panel at the bottom of the screen, within thumb reach
+        let catSheetTarget = null;
+        function openCategorySheet(sel) {
+            catSheetTarget = sel;
+            const list = document.getElementById('catSheetList');
+            list.innerHTML = EXPENSE_CATEGORIES.map(c =>
+                `<button type="button" class="cat-sheet-item${c === sel.value ? ' chosen' : ''}" data-cat="${c}">${c}${c === sel.value ? ' ✓' : ''}</button>`).join('');
+            list.querySelectorAll('.cat-sheet-item').forEach(b => b.addEventListener('click', () => pickCategory(b.dataset.cat)));
+            document.getElementById('catSheet').classList.add('show');
+        }
+        function pickCategory(cat) {
+            const sel = catSheetTarget;
+            closeCategorySheet();
+            if (!sel || sel.value === cat) return;
+            sel.value = cat;
+            sel.dispatchEvent(new Event('change', { bubbles: true }));
+            sel.dispatchEvent(new Event('input', { bubbles: true }));   // saves, like typing does
+        }
+        function closeCategorySheet() {
+            document.getElementById('catSheet').classList.remove('show');
+            catSheetTarget = null;
+        }
+
         function addExpense() {
             const expenseId = Date.now();
             addExpenseWithId(expenseId);
@@ -1763,19 +1815,10 @@
                         </div>
                         <div class="form-group">
                             <label>Category</label>
-                            <select class="expense-category">
-                                <option value="Hotel">Hotel</option>
-                                <option value="Meals">Meals</option>
-                                <option value="Car Rental">Car Rental</option>
-                                <option value="Airfare">Airfare</option>
-                                <option value="Gas/Fuel">Gas/Fuel</option>
-                                <option value="Parking">Parking</option>
-                                <option value="Tolls">Tolls</option>
-                                <option value="Taxi/Uber">Taxi/Uber</option>
-                                <option value="Office Supplies">Office Supplies</option>
-                                <option value="Internet/Phone">Internet/Phone</option>
-                                <option value="Other">Other</option>
-                            </select>
+                            <div class="cat-pick">
+                                <select class="expense-category" tabindex="-1">${EXPENSE_CATEGORIES.map(c => `<option value="${c}">${c}</option>`).join('')}</select>
+                                <button type="button" class="cat-pick-tap" aria-label="Choose category" onclick="openCategorySheet(this.previousElementSibling)"></button>
+                            </div>
                         </div>
                         <div class="form-group">
                             <label>Description</label>
@@ -5624,7 +5667,7 @@
                         const entry = document.getElementById(`expense-${expenseId}`);
                         if (entry) {
                             if (expense.date) entry.querySelector('.expense-date').value = expense.date;
-                            if (expense.category) entry.querySelector('.expense-category').value = expense.category;
+                            if (expense.category) setExpenseCategory(entry, expense);
                             if (expense.description) entry.querySelector('.expense-description').value = expense.description;
                             if (expense.amount) entry.querySelector('.expense-amount').value = expense.amount;
                         }
