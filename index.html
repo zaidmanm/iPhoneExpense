@@ -836,6 +836,23 @@
                     </div>
                 </div>
             </div>
+
+            <!-- The handwritten service report page: scanned with the receipt scanner, kept gray at
+                 higher detail, and added to the PDF as a page of its own -->
+            <div class="card" id="serviceReportCard">
+                <div class="card-title"><span class="card-icon">📄</span> Service Report</div>
+                <div class="expense-btns">
+                    <div class="expense-btns-row">
+                        <button class="btn btn-secondary btn-small" onclick="triggerCamera('svc', event)">📷 Camera</button>
+                        <button class="btn btn-secondary btn-small" onclick="triggerGallery('svc', event)">🖼️ Gallery</button>
+                        <button class="btn btn-secondary btn-small" id="edit-btn-svc" style="display:none;" onclick="openCropModal('svc', event)">✏️ Edit</button>
+                        <button class="btn btn-danger btn-small" id="delete-btn-svc" style="display:none;" onclick="deleteReceipt('svc', event)">🗑️ Delete</button>
+                    </div>
+                </div>
+                <input type="file" id="file-camera-svc" accept="image/*" capture="environment" style="display:none;" onchange="handleReceiptUpload(this, 'svc')">
+                <input type="file" id="file-gallery-svc" accept="image/*" style="display:none;" onchange="handleReceiptUpload(this, 'svc')">
+                <div class="receipt-preview" id="preview-svc"></div>
+            </div>
         </div>
 
         <!-- ╔══ TAB 2: EXPENSES ══╗ -->
@@ -1503,7 +1520,19 @@
             });
         }
 
+        // Keeps the Service Report card in step with the picture (gone after Clear or loading another report)
+        function svcPreviewSync() {
+            const preview = document.getElementById('preview-svc');
+            if (!preview) return;
+            const has = !!receiptImages.svc;
+            if (!has && preview.innerHTML) preview.innerHTML = '';
+            const e = document.getElementById('edit-btn-svc'), d = document.getElementById('delete-btn-svc');
+            if (e) e.style.display = has ? 'inline-block' : 'none';
+            if (d) d.style.display = has ? 'inline-block' : 'none';
+        }
+
         function saveData() {
+            svcPreviewSync();
             try {
                 const data = {
                     reportNumber: document.getElementById('reportNumber').value,
@@ -1904,7 +1933,9 @@
                 
                 reader.onload = function(e) {
                     // Compress to max 1800px, JPEG 0.88 quality — high quality, readable receipts
-                    compressImage(e.target.result, 1800, 0.88, function(imageData) {
+                    // (the service report page is kept larger, for handwriting)
+                    const isPage = expenseId === 'svc';
+                    compressImage(e.target.result, isPage ? 3300 : 1800, isPage ? 0.92 : 0.88, function(imageData) {
                         receiptImages[expenseId] = imageData;
                         
                         const preview = document.getElementById(`preview-${expenseId}`);
@@ -3383,11 +3414,19 @@
         // a bigger one is shrunk in small steps until it fits (never below 900 px wide).
         const SCAN_TARGET_BYTES = 200 * 1024;
         function scanDataBytes(url) { return Math.round((url.length - url.indexOf(',') - 1) * 3 / 4); }
-        function scanEncode(canvas, quality) {
+        // Size rules: a receipt about 200 KB and at least 900 px wide; the handwritten service report
+        // page about 800 KB and at least 1700 px wide (about 200 dots per inch across a Letter page)
+        const SVC_TARGET_BYTES = 800 * 1024;
+        function scanSizeFor(id) {
+            return id === 'svc' ? { target: SVC_TARGET_BYTES, minW: 1700 } : { target: SCAN_TARGET_BYTES, minW: 900 };
+        }
+
+        function scanEncode(canvas, quality, id) {
+            const rule = scanSizeFor(id === undefined ? currentCropExpenseId : id);
             let c = canvas, url = c.toDataURL('image/jpeg', quality);
-            while (scanDataBytes(url) > SCAN_TARGET_BYTES && c.width > 900) {
+            while (scanDataBytes(url) > rule.target && c.width > rule.minW) {
                 const n = document.createElement('canvas');
-                const f = Math.max(900 / c.width, 0.85);
+                const f = Math.max(rule.minW / c.width, 0.85);
                 n.width = Math.round(c.width * f); n.height = Math.round(c.height * f);
                 const ctx = n.getContext('2d');
                 ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
@@ -3435,7 +3474,7 @@
 
         // Turns a picture gray and saves it at the size target (about 200 KB), like a scanned receipt.
         // A gray picture already under the target is saved as it is, with no extra loss.
-        function scanSmallGray(canvas) {
+        function scanSmallGray(canvas, id) {
             if (!scanCanvasIsGray(canvas)) {
                 const ctx = canvas.getContext('2d');
                 const d = ctx.getImageData(0, 0, canvas.width, canvas.height), p = d.data;
@@ -3445,11 +3484,11 @@
                 }
                 ctx.putImageData(d, 0, 0);
             }
-            return scanEncode(canvas, 0.85);
+            return scanEncode(canvas, 0.85, id);
         }
 
         // Makes a kept picture gray and small; a gray one already under the target stays as it is
-        function scanShrinkPicture(dataUrl) {
+        function scanShrinkPicture(dataUrl, id) {
             if (!dataUrl) return Promise.resolve(dataUrl);
             return scanLoadImage(dataUrl).then(img => {
                 const c = document.createElement('canvas');
@@ -3457,15 +3496,15 @@
                 const ctx = c.getContext('2d');
                 ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
                 ctx.drawImage(img, 0, 0);
-                if (scanCanvasIsGray(c) && scanDataBytes(dataUrl) <= SCAN_TARGET_BYTES) return dataUrl;
-                return scanSmallGray(c);
+                if (scanCanvasIsGray(c) && scanDataBytes(dataUrl) <= scanSizeFor(id).target) return dataUrl;
+                return scanSmallGray(c, id);
             }).catch(() => dataUrl);
         }
 
         // "Keep Original": the photo is kept uncropped, turned gray and made smaller like a scan
         async function scanShrinkKept(id) {
             const before = receiptImages[id];
-            const small = await scanShrinkPicture(before);
+            const small = await scanShrinkPicture(before, id);
             if (small === before || receiptImages[id] !== before) return;
             receiptImages[id] = small;
             const preview = document.getElementById(`preview-${id}`);
@@ -5504,8 +5543,25 @@
 
             yPos += 20;
 
+            // The handwritten service report: the next page, filling it, ahead of the receipt pictures
+            if (receiptImages.svc) {
+                doc.addPage();
+                const top = SAFE, boxW = PW - 2 * SAFE, boxH = BOTTOM - top;
+                const pic = new Image();
+                pic.src = receiptImages.svc;
+                const aspect = (pic.width && pic.height) ? pic.width / pic.height : 8.5 / 11;
+                let w = boxW, h = boxW / aspect;
+                if (h > boxH) { h = boxH; w = boxH * aspect; }
+                try {
+                    const fmt = String(receiptImages.svc).startsWith('data:image/png') ? 'PNG' : 'JPEG';
+                    doc.addImage(receiptImages.svc, fmt, SAFE + (boxW - w) / 2, top, w, h, undefined, 'FAST');
+                } catch (e) { console.error('Service report page:', e); }
+                // Receipts start on a fresh page after it
+                if (Object.keys(receiptImages).some(id => id !== 'svc')) { doc.addPage(); yPos = NEW_PAGE_Y; }
+            }
+
             // Add receipt images if they exist
-            const receiptIds = Object.keys(receiptImages);
+            const receiptIds = Object.keys(receiptImages).filter(id => id !== 'svc');
             if (receiptIds.length > 0) {
                 // Room for the heading plus one row of receipts, or start a new page
                 if (yPos + 10 + 3 + 100 > BOTTOM) {
@@ -5535,7 +5591,7 @@
                     .filter(eid => receiptImages[eid]);
                 // Also include any receipt ids not in rawExpenses (shouldn't happen, but safety)
                 Object.keys(receiptImages).forEach(eid => {
-                    if (!sortedReceiptIds.includes(eid)) sortedReceiptIds.push(eid);
+                    if (eid !== 'svc' && !sortedReceiptIds.includes(eid)) sortedReceiptIds.push(eid);
                 });
 
                 // Process receipts sequentially to handle async PDF conversions
