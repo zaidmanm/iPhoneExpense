@@ -2038,8 +2038,11 @@
                 ctx.rotate(degrees * Math.PI / 180);
                 ctx.drawImage(img, -img.width / 2, -img.height / 2);
                 
-                // Turned once and saved once (no extra shrinking for a picture under the size target)
-                const rotatedRaw = scanReencode(canvas);
+                // Turned once and saved once (no extra shrinking for a picture under the size target).
+                // Before a scan the photo keeps its quality for the scanner; a kept picture turned in
+                // Edit is saved gray at the size target (about 200 KB), like a scan.
+                const rotatedRaw = (afterTurn || perspectiveMode) ? scanReencode(canvas)
+                    : (scanCanvasIsGray(canvas) ? scanEncode(canvas, 0.92) : scanSmallGray(canvas));
                 (function(rotatedImage) {
                     cropImage.onload = function() { cropImage.onload = null; scanFitImage(); if (afterTurn) afterTurn(); };
                     cropImage.src = rotatedImage;
@@ -2706,7 +2709,8 @@
             if (scanAutoMode) {
                 const id = currentCropExpenseId;
                 closeCropModal();
-                if (id && receiptImages[id]) scanReadAmount(id, receiptImages[id]);
+                // The kept picture gets the same size rule as a scan (about 200 KB), colours kept
+                if (id && receiptImages[id]) scanShrinkKept(id).then(() => scanReadAmount(id, receiptImages[id]));
             } else {
                 cancelPerspectiveMode();
             }
@@ -3427,6 +3431,51 @@
             }
             ctx.putImageData(d, 0, 0);
             return scanEncode(out, 0.8);
+        }
+
+        // Turns a picture gray and saves it at the size target (about 200 KB), like a scanned receipt.
+        // A gray picture already under the target is saved as it is, with no extra loss.
+        function scanSmallGray(canvas) {
+            if (!scanCanvasIsGray(canvas)) {
+                const ctx = canvas.getContext('2d');
+                const d = ctx.getImageData(0, 0, canvas.width, canvas.height), p = d.data;
+                for (let i = 0; i < p.length; i += 4) {
+                    const g = Math.round(0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]);
+                    p[i] = p[i + 1] = p[i + 2] = g;
+                }
+                ctx.putImageData(d, 0, 0);
+            }
+            return scanEncode(canvas, 0.85);
+        }
+
+        // Makes a kept picture gray and small; a gray one already under the target stays as it is
+        function scanShrinkPicture(dataUrl) {
+            if (!dataUrl) return Promise.resolve(dataUrl);
+            return scanLoadImage(dataUrl).then(img => {
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth; c.height = img.naturalHeight;
+                const ctx = c.getContext('2d');
+                ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+                ctx.drawImage(img, 0, 0);
+                if (scanCanvasIsGray(c) && scanDataBytes(dataUrl) <= SCAN_TARGET_BYTES) return dataUrl;
+                return scanSmallGray(c);
+            }).catch(() => dataUrl);
+        }
+
+        // "Keep Original": the photo is kept uncropped, turned gray and made smaller like a scan
+        async function scanShrinkKept(id) {
+            const before = receiptImages[id];
+            const small = await scanShrinkPicture(before);
+            if (small === before || receiptImages[id] !== before) return;
+            receiptImages[id] = small;
+            const preview = document.getElementById(`preview-${id}`);
+            if (preview) {
+                preview.innerHTML = `<img src="${small}" alt="Receipt" style="cursor: pointer;">`;
+                preview.querySelector('img').addEventListener('click', e => showReceiptModal(small, e));
+            }
+            saveData();
+            clearTimeout(gistSyncTimer);
+            gistSyncTimer = setTimeout(pushToGist, 1500);
         }
 
         // Saves the finished picture, shows it, backs it up and reads the amount
