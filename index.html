@@ -966,6 +966,8 @@
                     <div id="advCloudStatus" style="font-size:13px;color:var(--ash);margin-bottom:4px;"></div>
                     <button class="btn btn-secondary" id="advRestoreBtn" onclick="restoreFromCloud()">⬇ Restore from cloud…</button>
                     <button class="btn btn-secondary" id="advCloudSetupBtn" onclick="closeAdvanced(); openGistSetup()">⚙ Cloud backup settings</button>
+                    <button class="btn btn-secondary" id="advImportAllBtn" style="display:none;" onclick="closeAdvanced(); document.getElementById('importAllFile').click()">📥 Bring in everything from a backup file</button>
+                    <input type="file" id="importAllFile" accept=".json,application/json" style="display:none;" onchange="importEverything(this)">
                 </div>
             </div>
             <div class="adv-section" id="advSaveHomeSection" style="display:none;">
@@ -3597,6 +3599,10 @@
         // Works on ALL browsers and platforms with zero file-picker friction.
 
         var GIST_API      = 'https://api.github.com/gists';
+        // The locked Cloudflare copy (orics.pages.dev) backs up to its own private store behind the
+        // sign-in instead of the GitHub Gist: no key to type, and nothing readable by link.
+        // The GitHub copy keeps using its Gist exactly as before. The two never talk to each other.
+        var CF_STORE      = /(^|\.)orics\.pages\.dev$/.test(location.hostname);
         var GIST_FILE     = 'ORICS_Backup.json';
         var gistSyncTimer = null;
         var gistIsSyncing = false;
@@ -3604,6 +3610,7 @@
         // ── Config helpers ─────────────────────────────────────────────────────────
 
         function getGistCfg() {
+            if (CF_STORE) return { token: 'signed-in', gistId: 'cloudflare' };
             return {
                 token:  localStorage.getItem('gistToken')  || '',
                 gistId: localStorage.getItem('gistId')     || ''
@@ -3676,6 +3683,20 @@
         // ── GitHub Gist API calls ──────────────────────────────────────────────────
 
         async function gistFetch(method, path, body) {
+            if (CF_STORE) {
+                let res;
+                try {
+                    res = await fetch('/api/store', {
+                        method: method === 'GET' ? 'GET' : 'PATCH', credentials: 'same-origin', redirect: 'manual',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: body ? JSON.stringify(body) : undefined
+                    });
+                } catch (e) { throw new Error('No connection to the backup — it will try again after the next change'); }
+                if (res.type === 'opaqueredirect' || res.status === 401 || res.status === 403)
+                    throw new Error('Signed out — close the app and open it again to sign in');
+                if (!res.ok) throw new Error('Backup error ' + res.status);
+                return res.json();
+            }
             const cfg = getGistCfg();
             const res = await fetch(GIST_API + path, {
                 method,
@@ -3864,6 +3885,15 @@
             const cfg = getGistCfg();
             const el = document.getElementById('advCloudStatus');
             const restore = document.getElementById('advRestoreBtn');
+            if (CF_STORE) {
+                document.getElementById('advCloudSetupBtn').style.display = 'none';
+                document.getElementById('advImportAllBtn').style.display = '';
+                restore.style.display = '';
+                const lastCf = parseInt(localStorage.getItem('gistLastSync') || '0');
+                el.textContent = 'Backs up by itself to your private Cloudflare store after every change. ' +
+                    (lastCf ? ('Last backup: ' + scanWhen(lastCf) + '.') : 'No backup yet.');
+                return;
+            }
             if (!cfg.token || !cfg.gistId) {
                 el.textContent = 'Not set up. Your reports are only on this phone.';
                 restore.style.display = 'none';
@@ -3935,6 +3965,38 @@
             const url  = URL.createObjectURL(blob);
             iosSafeDownload(url, fileName);
             URL.revokeObjectURL(url);
+        }
+
+        // ── Bring in everything from a backup file (the Cloudflare copy's one-time move) ──
+        // Takes the current report, receipt pictures, customers, settings and payment tracking from a
+        // backup file saved by the GitHub copy, keeps them on this phone, and backs them up here.
+        function importEverything(input) {
+            if (!input.files || !input.files[0]) return;
+            const file = input.files[0];
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                input.value = '';
+                let data;
+                try { data = JSON.parse(e.target.result); }
+                catch (err) { showDialog('Error', 'Could not read file:\n' + err.message); return; }
+                if (!data.backupVersion || !data.submittedReports) {
+                    showDialog('Invalid File', 'This does not appear to be a valid ORICS backup file.'); return;
+                }
+                let pics = 0;
+                try { pics = Object.keys(data.receiptImagesData ? JSON.parse(data.receiptImagesData) : {}).length; } catch (err) {}
+                showConfirm('Bring In Everything?',
+                    `The file has ${data.submittedReports.length} report(s) in payment tracking and ${pics} receipt picture(s).\n\n` +
+                    'It replaces what this copy of the app has now, then backs it all up to your private Cloudflare store.',
+                    async function() {
+                        localStorage.removeItem('expenseReportData');   // the file's open report wins
+                        receiptImages = {};
+                        localStorage.removeItem('gistReceiptSent');     // send every picture
+                        applyBackupData(data);
+                        await pushToGist();
+                        showDialog('Done ✓', `${data.submittedReports.length} report(s) and ${pics} picture(s) are in, and backed up.`);
+                    });
+            };
+            reader.readAsText(file);
         }
 
         // ── Import JSON backup (merge reports, don't overwrite everything) ─────────
